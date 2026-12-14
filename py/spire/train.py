@@ -135,6 +135,8 @@ class HostSection:
     transport: str = "stdio"  # "stdio" | "pipe" (named pipes on one completion port, notes/transport-spec.md)
     priority: str = ""  # host process priority class ("" = inherit; spire.sysutil.PRIORITY_CLASSES)
     cpus: str = ""  # host CPU affinity ("" = any, "p" / "e" = performance / efficiency cores, "0,1,10-13")
+    canonical_rest: bool = False  # wrap hosts with CanonicalRestHost (fold REST->SMITH->SELECT->CONFIRM)
+    rest_no_cancel: bool = False  # ablation: keep 2-3 step REST->SMITH UI, only remove CANCEL
 
 
 @dataclass(frozen=True)
@@ -1084,12 +1086,19 @@ def make_hosts(sec: HostSection, n: int, *, seed: int, log_dir: Path, name: str,
     try:
         for i in range(n):
             cmd = base or fake_host_command(sec.fake, seed * 1000 + i, sec.fake_latency_ms)
-            hosts.append(HostProcess(HostConfig(
+            h: Host = HostProcess(HostConfig(
                 command=tuple(cmd), env=env, start_timeout=sec.start_timeout, reset_timeout=sec.reset_timeout,
                 step_timeout=sec.step_timeout, max_restarts=sec.max_restarts, restart_window=sec.restart_window,
                 log_path=str(log_dir / f"{name}-h{i:02d}.stderr.log"), name=f"{name}-h{i:02d}",
                 transport=sec.transport, expected_hashes=expected_hashes, priority=sec.priority, cpus=sec.cpus),
-                mux=mux, training_hidden=training_hidden))
+                mux=mux, training_hidden=training_hidden)
+            if sec.canonical_rest:
+                from .canonical_rest import CanonicalRestHost
+                h = CanonicalRestHost(h)
+            elif sec.rest_no_cancel:
+                from .canonical_rest import RestNoCancelHost
+                h = RestNoCancelHost(h)
+            hosts.append(h)
     except BaseException:
         for h in hosts:
             h.close()

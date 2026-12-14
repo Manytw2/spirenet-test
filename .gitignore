@@ -10,6 +10,7 @@ vocab-export/
 /checkpoints/
 *.pt
 /runs/
+refactor/runs/
 eval/results/
 
 # python

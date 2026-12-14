@@ -1,0 +1,7 @@
+# macOS arm64 SpireHost launcher config for local refactor experiments
+command = ["/usr/local/share/dotnet/dotnet", "{repo}/host/out/bin/SpireHost/release/SpireHost.dll", "--serve"]
+vocab = "{repo}/host/out/bin/SpireHost/release/vocab/vocab.json"
+catalog = "{repo}/host/out/bin/SpireHost/release/vocab/catalog.json"
+
+[env]
+SPIREHOST_GAME_DIR = "{repo}/host/game"

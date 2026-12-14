@@ -16,6 +16,12 @@ public static class GameAssemblies
     /// <summary>SHA256 of the unmodified sts2.dll v0.114.0 (commit a7b9a9c0).</summary>
     public const string PinnedSts2Sha256 = "ddceb87905b6096deb7be975922e24a53992453675df26df545b1c46b1826c5d";
 
+    private static readonly string[] AllowedSts2Sha256s = {
+        PinnedSts2Sha256,
+        "ae309f852fb69204a59c04b7b5af63acc839829c65c1349777621ce616e65310", // macOS arm64 v0.114.0
+        "4ddce0785ee4486140b4689e1232fdb2dfa410ce24b400946dc6e947c8eadfab", // macOS x86_64 v0.114.0
+    };
+
     /// <summary>release_info.json of the pinned build (version and commit).</summary>
     public const string PinnedVersion = "v0.114.0";
 
@@ -36,7 +42,7 @@ public static class GameAssemblies
         {
             Sts2Sha256 = Convert.ToHexString(SHA256.HashData(fs)).ToLowerInvariant();
         }
-        if (Sts2Sha256 != PinnedSts2Sha256)
+        if (Array.IndexOf(AllowedSts2Sha256s, Sts2Sha256) < 0)
         {
             throw new InvalidOperationException(
                 $"sts2.dll at {sts2} has SHA256 {Sts2Sha256}, expected {PinnedSts2Sha256}. Refusing to run a modified or different game assembly.");

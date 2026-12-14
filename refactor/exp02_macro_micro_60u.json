@@ -1,0 +1,64 @@
+{
+  "run_name": "EXP-02-macro-micro-60u",
+  "run_root": "refactor/runs",
+  "topology": "processes",
+  "seed": 20261214,
+  "max_updates": 60,
+  "vocab": "host",
+  "catalog": "host",
+  "metrics_interval_s": 5.0,
+  "tokenizer": {
+    "cycle_ban": true,
+    "commit_select": false
+  },
+  "model": {
+    "override": {
+      "d_model": 128,
+      "n_layers": 2,
+      "n_heads": 4,
+      "d_ff": 256,
+      "d_id": 32,
+      "d_cond": 32,
+      "d_static": 64
+    }
+  },
+  "ppo": {
+    "epochs": 1,
+    "minibatch": 512,
+    "micro_batch": 256,
+    "lr": 0.001,
+    "ent_coef": 0.006,
+    "gae": {
+      "macro_micro": true
+    }
+  },
+  "rollout": {
+    "segment_len": 128
+  },
+  "episodes": {
+    "lineups": [
+      ["IRONCLAD", 1.0]
+    ],
+    "ascensions": [
+      [0, 1.0]
+    ]
+  },
+  "hosts": {
+    "real": true,
+    "real_config": "/Users/daydream/dev/spirenet/refactor/mac_host.toml",
+    "transport": "stdio",
+    "envs_per_actor": 4,
+    "canonical_rest": true
+  },
+  "actor": {
+    "device": "mps",
+    "compile": false
+  },
+  "learner": {
+    "device": "mps",
+    "iteration_samples": 1024,
+    "ring_capacity_samples": 16384,
+    "compile": false,
+    "cuda_graphs": false
+  }
+}

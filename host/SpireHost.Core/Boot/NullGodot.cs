@@ -37,9 +37,14 @@ public static unsafe class NullGodot
         {
             return;
         }
+        if (OperatingSystem.IsMacOS() && RuntimeInformation.ProcessArchitecture == Architecture.Arm64)
+        {
+            InstallMacOsArm64();
+            return;
+        }
         if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
         {
-            throw new PlatformNotSupportedException("NullGodot thunks are generated for x64 only.");
+            throw new PlatformNotSupportedException("NullGodot thunks are generated for x64 (and macOS arm64) only.");
         }
         bool sysV = OperatingSystem.IsLinux();
         if (!sysV && !OperatingSystem.IsWindows())
@@ -444,4 +449,136 @@ public static unsafe class NullGodot
 
     [DllImport("kernel32", SetLastError = true)]
     private static extern bool VirtualProtect(IntPtr lpAddress, nuint dwSize, uint flNewProtect, out uint lpflOldProtect);
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // macOS arm64 (AAPCS64): MAP_JIT + pthread_jit_write_protect_np + sys_icache_invalidate
+    // ---------------------------------------------------------------------------------------------------------------
+
+    private static void InstallMacOsArm64()
+    {
+        Type nativeFuncs = typeof(Godot.GodotObject).Assembly.GetType("Godot.NativeInterop.NativeFuncs", throwOnError: true)!;
+        Type table = nativeFuncs.GetNestedType("UnmanagedCallbacks", BindingFlags.NonPublic | BindingFlags.Public)
+            ?? throw new MissingMemberException("NativeFuncs.UnmanagedCallbacks");
+        FieldInfo[] fields = table.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+        int tableSize = Marshal.SizeOf(table);
+        if (tableSize != fields.Length * IntPtr.Size)
+        {
+            throw new InvalidOperationException($"Unexpected UnmanagedCallbacks layout: {fields.Length} fields, {tableSize} bytes.");
+        }
+        Array.Sort(fields, (a, b) => Marshal.OffsetOf(table, a.Name).ToInt64().CompareTo(Marshal.OffsetOf(table, b.Name).ToInt64()));
+
+        int n = fields.Length;
+        _names = new string[n];
+        _counters = (long*)NativeMemory.AllocZeroed((nuint)n, sizeof(long));
+
+        const int thunkSlot = 128; // 32 arm64 instructions max per thunk
+        nuint totalBytes = (nuint)(n * thunkSlot);
+        const int PROT_RW = 1 | 2;
+        const int PROT_RX = 1 | 4;
+        const int MAP_PRIVATE_ANON = 0x0002 | 0x1000;
+        IntPtr mem = mac_mmap(IntPtr.Zero, totalBytes, PROT_RW, MAP_PRIVATE_ANON, -1, 0);
+        if (mem == new IntPtr(-1))
+        {
+            throw new OutOfMemoryException("macOS mmap for NullGodot thunks failed, errno " + Marshal.GetLastPInvokeError());
+        }
+        byte* code = (byte*)mem;
+        nint* ptrs = (nint*)NativeMemory.AllocZeroed((nuint)n, (nuint)IntPtr.Size);
+
+        byte[] staged = new byte[n * thunkSlot];
+        fixed (byte* stagedPtr = staged)
+        {
+            for (int i = 0; i < n; i++)
+            {
+                _names[i] = fields[i].Name;
+                int hidden = Arm64HiddenReturnSize(fields[i].FieldType);
+                uint* p = (uint*)(stagedPtr + i * thunkSlot);
+                ptrs[i] = (nint)(code + i * thunkSlot);
+
+                // Load &_counters[i] into x9
+                ulong addr = (ulong)(_counters + i);
+                *p++ = 0xD2800009u | ((uint)(addr & 0xFFFFu) << 5);                 // movz x9, #imm0
+                *p++ = 0xF2A00009u | ((uint)((addr >> 16) & 0xFFFFu) << 5);         // movk x9, #imm1, lsl #16
+                *p++ = 0xF2C00009u | ((uint)((addr >> 32) & 0xFFFFu) << 5);         // movk x9, #imm2, lsl #32
+                *p++ = 0xF2E00009u | ((uint)((addr >> 48) & 0xFFFFu) << 5);         // movk x9, #imm3, lsl #48
+                // Increment counter: ldr x10, [x9]; add x10, x10, #1; str x10, [x9]
+                *p++ = 0xF940012Au;
+                *p++ = 0x9100054Au;
+                *p++ = 0xF900012Au;
+
+                // Zero return registers: x0, x1, v0..v3
+                *p++ = 0xD2800000u; // mov x0, #0
+                *p++ = 0xD2800001u; // mov x1, #0
+                *p++ = 0x6F00E400u; // movi v0.2d, #0
+                *p++ = 0x6F00E401u; // movi v1.2d, #0
+                *p++ = 0x6F00E402u; // movi v2.2d, #0
+                *p++ = 0x6F00E403u; // movi v3.2d, #0
+
+                if (hidden > 0)
+                {
+                    // Indirect return buffer in x8: zero-fill [x8 + 0 .. hidden)
+                    int off = 0;
+                    for (; off + 8 <= hidden; off += 8)
+                    {
+                        *p++ = 0xF900011Fu | ((uint)(off / 8) << 10);               // str xzr, [x8, #off]
+                    }
+                    for (; off < hidden; off++)
+                    {
+                        *p++ = 0x3900011Fu | ((uint)off << 10);                     // strb wzr, [x8, #off]
+                    }
+                }
+                *p++ = 0xD65F03C0u; // ret
+
+                if ((byte*)p - (stagedPtr + i * thunkSlot) > thunkSlot)
+                {
+                    throw new InvalidOperationException("NullGodot arm64 thunk overflow for " + fields[i].Name);
+                }
+            }
+            // Write into MAP_JIT using a native-only helper or mprotect? On macOS arm64, MAP_JIT pages cannot execute
+            // managed JIT code while pthread_jit_write_protect_np(0) is active, so use non-MAP_JIT mmap + mprotect(RX).
+            Buffer.MemoryCopy(stagedPtr, code, (long)totalBytes, (long)totalBytes);
+        }
+        if (mac_mprotect(mem, totalBytes, PROT_RX) != 0)
+        {
+            throw new InvalidOperationException("macOS mprotect(PROT_RX) for NullGodot thunks failed, errno " + Marshal.GetLastPInvokeError());
+        }
+        sys_icache_invalidate(mem, totalBytes);
+
+        MethodInfo init = nativeFuncs.GetMethod("Initialize", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)
+            ?? throw new MissingMethodException("NativeFuncs.Initialize");
+        init.Invoke(null, new object[] { (nint)ptrs, tableSize });
+        _installed = true;
+        PatchRegistry.Note("null-godot-table", "Godot.NativeInterop.NativeFuncs::Initialize (GodotSharp, not the game)", "native thunk table (macOS arm64)",
+            PatchCategory.Plumbing,
+            $"All {n} GodotSharp->engine function pointers point at counting arm64 no-op thunks that return zero.");
+    }
+
+    private static int Arm64HiddenReturnSize(Type functionPointerType)
+    {
+        if (!functionPointerType.IsFunctionPointer)
+        {
+            throw new InvalidOperationException("UnmanagedCallbacks field is not a function pointer: " + functionPointerType);
+        }
+        Type ret = functionPointerType.GetFunctionPointerReturnType();
+        if (ret == typeof(void) || ret.IsPointer || ret.IsFunctionPointer || ret.IsPrimitive || ret.IsEnum || ret == typeof(IntPtr) || ret == typeof(UIntPtr))
+        {
+            return 0;
+        }
+        int size = Marshal.SizeOf(ret);
+        // AAPCS64: structs <= 16 bytes return in x0/x1; larger structs return via x8 (except HFA of <=4 floats/doubles,
+        // which Godot NativeFuncs callbacks don't exceed 32B for; zeroing x8 only when > 16 and not HFA).
+        if (size <= 16)
+        {
+            return 0;
+        }
+        return size;
+    }
+
+    [DllImport("/usr/lib/libSystem.B.dylib", EntryPoint = "mmap", SetLastError = true)]
+    private static extern IntPtr mac_mmap(IntPtr addr, nuint length, int prot, int flags, int fd, long offset);
+
+    [DllImport("/usr/lib/libSystem.B.dylib", EntryPoint = "mprotect", SetLastError = true)]
+    private static extern int mac_mprotect(IntPtr addr, nuint len, int prot);
+
+    [DllImport("/usr/lib/libSystem.B.dylib")]
+    private static extern void sys_icache_invalidate(IntPtr start, nuint len);
 }

@@ -28,6 +28,11 @@ from pathlib import Path
 
 PINNED_VERSION = "v0.114.0"
 PINNED_STS2_SHA256 = "ddceb87905b6096deb7be975922e24a53992453675df26df545b1c46b1826c5d"
+PINNED_STS2_SHA256S = {
+    PINNED_STS2_SHA256,
+    "ae309f852fb69204a59c04b7b5af63acc839829c65c1349777621ce616e65310",  # macos arm64 v0.114.0
+    "4ddce0785ee4486140b4689e1232fdb2dfa410ce24b400946dc6e947c8eadfab",  # macos x86_64 v0.114.0
+}
 # LocalizationBootstrap accepts this bundle (the one this script builds from the v0.114.0 SlayTheSpire2.pck).
 PINNED_BUNDLE_SHA256 = "930ad636b677c4088f68aa3490191884b474cc43877fa27d872951e9524fd6eb"
 BUNDLE_NAME = "fair-localization-eng.json"
@@ -75,9 +80,22 @@ def sha256_file(path: Path) -> str:
 
 def find_data_dir(install: Path) -> Path:
     dirs = sorted(d for d in install.glob("data_sts2_*") if d.is_dir())
-    if len(dirs) != 1:
-        raise PrepareError(f"expected exactly one data_sts2_<platform> directory in {install}, found {[d.name for d in dirs]}")
-    return dirs[0]
+    if len(dirs) == 1:
+        return dirs[0]
+    import platform
+    arch = platform.machine().lower()
+    for d in dirs:
+        if arch in d.name.lower():
+            return d
+    raise PrepareError(f"expected exactly one data_sts2_<platform> directory in {install}, found {[d.name for d in dirs]}")
+
+
+def find_pck(install: Path) -> Path:
+    for name in ("SlayTheSpire2.pck", "Slay the Spire 2.pck"):
+        p = install / name
+        if p.is_file():
+            return p
+    raise PrepareError(f"no SlayTheSpire2.pck or 'Slay the Spire 2.pck' found in {install}")
 
 
 def read_loc_entries(pck: Path) -> dict[str, bytes]:
@@ -145,7 +163,7 @@ def main() -> int:
 
     data_dir = find_data_dir(install)
     sts2_sha = sha256_file(data_dir / "sts2.dll")
-    if sts2_sha != PINNED_STS2_SHA256:
+    if sts2_sha not in PINNED_STS2_SHA256S:
         raise PrepareError(f"{data_dir / 'sts2.dll'} has SHA256 {sts2_sha}; the host needs the unmodified {PINNED_VERSION} "
                            f"({PINNED_STS2_SHA256}). Install exactly that game version.")
     release_info_path = install / "release_info.json"
@@ -153,10 +171,11 @@ def main() -> int:
     if release_info["version"] != PINNED_VERSION:
         raise PrepareError(f"{release_info_path}: version {release_info['version']}, expected {PINNED_VERSION}")
 
-    bundle = build_bundle(read_loc_entries(install / "SlayTheSpire2.pck"), release_info)
+    pck_path = find_pck(install)
+    bundle = build_bundle(read_loc_entries(pck_path), release_info)
     bundle_sha = hashlib.sha256(bundle).hexdigest()
     if bundle_sha != PINNED_BUNDLE_SHA256:
-        raise PrepareError(f"the localisation bundle built from {install / 'SlayTheSpire2.pck'} has SHA256 {bundle_sha}, "
+        raise PrepareError(f"the localisation bundle built from {pck_path} has SHA256 {bundle_sha}, "
                            f"expected {PINNED_BUNDLE_SHA256}")
 
     out.mkdir(parents=True, exist_ok=True)
