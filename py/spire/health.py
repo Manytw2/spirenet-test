@@ -240,7 +240,10 @@ class HealthStats:
         verb: int,
         entropy: float | None = None,
     ) -> None:
-        """Record one policy decision."""
+        """Record one policy decision (skipping forced 1-action frames like post-heal proceed)."""
+        n_act = int(frame.table(Table.ACTIONS).shape[0])
+        if n_act < 2:
+            return
         kind_name = Kind(kind).name if 0 <= kind < len(Kind) else "OTHER"
         bucket = self.classify_action(frame, action_row, kind, verb)
 
@@ -248,12 +251,10 @@ class HealthStats:
         lk[bucket] = lk.get(bucket, 0) + 1
 
         if entropy is not None and math.isfinite(entropy):
-            n_act = int(frame.table(Table.ACTIONS).shape[0])
-            if n_act >= 2:
-                norm_h = float(entropy) / math.log(n_act)
-                ne = self.norm_ent.setdefault(lineup, {}).setdefault(kind_name, [0.0, 0.0])
-                ne[0] += max(0.0, min(1.0, norm_h))
-                ne[1] += 1.0
+            norm_h = float(entropy) / math.log(n_act)
+            ne = self.norm_ent.setdefault(lineup, {}).setdefault(kind_name, [0.0, 0.0])
+            ne[0] += max(0.0, min(1.0, norm_h))
+            ne[1] += 1.0
 
     def record_death(self, lineup: str, frame: Frame | None) -> None:
         """Record remaining gold and owned potions on a death episode."""
