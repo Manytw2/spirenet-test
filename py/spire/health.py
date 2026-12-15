@@ -501,19 +501,71 @@ def analyze_run_health(
     }
 
 
-def format_health_report(report: Mapping[str, Any]) -> str:
+_KIND_ZH: dict[str, str] = {
+    "REST": "营火",
+    "CARD_REWARD": "选牌",
+    "SHOP": "商店",
+    "MAP": "地图",
+    "COMBAT": "战斗",
+    "EVENT": "事件",
+    "TREASURE": "宝箱",
+    "CARD_SELECT": "牌库选牌",
+}
+
+_BUCKET_ZH: dict[str, str] = {
+    "play_card": "出牌",
+    "end_turn_zero_e": "空费结束",
+    "end_turn_with_e": "剩费结束",
+    "use_potion": "用药",
+    "discard_potion": "弃药",
+    "heal": "回血",
+    "smith": "锻造",
+    "proceed": "继续",
+    "pick": "拿牌",
+    "alt": "跳过/其他",
+    "buy_card": "买牌",
+    "buy_relic": "买遗物",
+    "buy_potion": "买药",
+    "remove_card": "删牌",
+    "monster": "小怪",
+    "elite": "精英",
+    "unknown": "问号",
+    "rest": "营火",
+    "shop": "商店",
+    "treasure": "宝箱",
+    "select": "选择",
+    "confirm": "确认",
+    "cancel": "取消",
+    "skip": "跳过",
+    "take_relic": "拿遗物",
+    "open_chest": "开箱",
+    "opt_0": "选项0",
+    "opt_1": "选项1",
+    "opt_2": "选项2",
+    "other": "其他",
+}
+
+
+def format_health_report(report: Mapping[str, Any], *, bilingual: bool = True) -> str:
     """Render a concise, terminal-friendly anti-collapse & health report."""
     lines: list[str] = []
-    lines.append(f"=== Health Report: {report['run']} (updates={report['updates']}) ===")
+    if bilingual:
+        lines.append(f"=== Health Report / 健康体检报告: {report['run']} (updates={report['updates']}) ===")
+    else:
+        lines.append(f"=== Health Report: {report['run']} (updates={report['updates']}) ===")
 
     # Alerts first
     alerts = report.get("alerts", [])
     if alerts:
-        lines.append(f"[!] Alerts ({len(alerts)}):")
+        hdr = f"[!] Alerts / 异常告警 ({len(alerts)}):" if bilingual else f"[!] Alerts ({len(alerts)}):"
+        lines.append(hdr)
         for a in alerts:
             lines.append(f"  - [{a['severity']}] {a['message']}")
     else:
-        lines.append("[OK] No collapse or optimization alerts triggered.")
+        lines.append(
+            "[OK] No collapse or optimization alerts triggered. / 未触发坍缩或优化异常告警。"
+            if bilingual else "[OK] No collapse or optimization alerts triggered."
+        )
 
     # Upstream learner summary
     lr = report.get("learner", {})
@@ -522,10 +574,8 @@ def format_health_report(report: Mapping[str, Any]) -> str:
     cf = lr.get("clipfrac")
     kl = lr.get("approx_kl")
     gn = lr.get("grad_norm")
-    lines.append(
-        "Learner: "
-        f"EV={ev:.3f}" if ev is not None else "Learner: EV=N/A"
-    )
+    prefix = "Learner(训练器): " if bilingual else "Learner: "
+    lines.append(f"{prefix}EV={ev:.3f}" if ev is not None else f"{prefix}EV=N/A")
     parts = []
     if vstd is not None:
         parts.append(f"V_std={vstd:.4f}")
@@ -542,25 +592,38 @@ def format_health_report(report: Mapping[str, Any]) -> str:
     surv = report.get("survival", {})
     h = report.get("health", {})
     if surv:
-        s_line = (
-            f"Survival ({surv['episodes']} eps, {surv['wins']} wins): "
-            f"P10={surv['p10_floor']} P50={surv['p50_floor']} P90={surv['p90_floor']} | "
-            f"Act2={surv['act2_rate']*100:.1f}% Act3={surv['act3_rate']*100:.1f}%"
-        )
-        if "death_gold_mean" in h:
-            s_line += f" | DeathGold={h['death_gold_mean']:.0f} DeathPot={h['death_potions_mean']:.2f}"
+        if bilingual:
+            s_line = (
+                f"Survival/生存 ({surv['episodes']} eps/局, {surv['wins']} wins/通关): "
+                f"P10={surv['p10_floor']} P50={surv['p50_floor']} P90={surv['p90_floor']}层 | "
+                f"Act2/二幕={surv['act2_rate']*100:.1f}% Act3/三幕={surv['act3_rate']*100:.1f}%"
+            )
+            if "death_gold_mean" in h:
+                s_line += f" | DeathGold/死时金币={h['death_gold_mean']:.0f} DeathPot/死时药水={h['death_potions_mean']:.2f}"
+        else:
+            s_line = (
+                f"Survival ({surv['episodes']} eps, {surv['wins']} wins): "
+                f"P10={surv['p10_floor']} P50={surv['p50_floor']} P90={surv['p90_floor']} | "
+                f"Act2={surv['act2_rate']*100:.1f}% Act3={surv['act3_rate']*100:.1f}%"
+            )
+            if "death_gold_mean" in h:
+                s_line += f" | DeathGold={h['death_gold_mean']:.0f} DeathPot={h['death_potions_mean']:.2f}"
         lines.append(s_line)
         if surv.get("top_killers"):
             top_k = ", ".join(f"{k}({c})" for k, c in surv["top_killers"][:4])
-            lines.append(f"Top Killers: {top_k}")
+            lines.append(f"Top Killers/主要死因: {top_k}" if bilingual else f"Top Killers: {top_k}")
 
     # Decision-kind anti-collapse radar
     overall = h.get("overall", {})
     ev_by_kind = lr.get("ev_by_kind", {})
     if overall:
         lines.append("")
-        lines.append(f"{'Kind':<12} {'N':>6} {'NormH':>6} {'Top1%':>6} {'EV':>6}  Marginal Distribution")
-        lines.append("-" * 78)
+        if bilingual:
+            lines.append(f"{'Kind(决策场景)':<18} {'N(样本)':>7} {'NormH(熵)':>9} {'Top1%':>6} {'EV':>6}  Marginal Distribution (动作分布)")
+            lines.append("-" * 92)
+        else:
+            lines.append(f"{'Kind':<12} {'N':>6} {'NormH':>6} {'Top1%':>6} {'EV':>6}  Marginal Distribution")
+            lines.append("-" * 78)
         for kind in ("REST", "CARD_REWARD", "SHOP", "MAP", "COMBAT", "EVENT", "TREASURE", "CARD_SELECT"):
             info = overall.get(kind)
             if not info:
@@ -571,12 +634,23 @@ def format_health_report(report: Mapping[str, Any]) -> str:
             kev = ev_by_kind.get(kind)
             nh_s = f"{nh:.3f}" if nh is not None else "  -  "
             ev_s = f"{kev:.3f}" if kev is not None else "  -  "
-            b_str = " ".join(
-                f"{b}:{p*100:.0f}%"
-                for b, p in list(info.get("buckets", {}).items())[:5]
-            )
-            lines.append(f"{kind:<12} {n:>6} {nh_s:>6} {t1*100:>5.1f}% {ev_s:>6}  {b_str}")
+            if bilingual:
+                kind_lbl = f"{kind}({_KIND_ZH.get(kind, '')})" if kind in _KIND_ZH else kind
+                b_str = " ".join(
+                    f"{b}({_BUCKET_ZH[b]}):{p*100:.0f}%" if b in _BUCKET_ZH else f"{b}:{p*100:.0f}%"
+                    for b, p in list(info.get("buckets", {}).items())[:5]
+                )
+                lines.append(f"{kind_lbl:<18} {n:>7} {nh_s:>9} {t1*100:>5.1f}% {ev_s:>6}  {b_str}")
+            else:
+                b_str = " ".join(
+                    f"{b}:{p*100:.0f}%"
+                    for b, p in list(info.get("buckets", {}).items())[:5]
+                )
+                lines.append(f"{kind:<12} {n:>6} {nh_s:>6} {t1*100:>5.1f}% {ev_s:>6}  {b_str}")
     else:
-        lines.append("(No semantic health telemetry in metrics.jsonl — run was recorded before HealthStats)")
+        lines.append(
+            "(No semantic health telemetry in metrics.jsonl / metrics.jsonl 中无语义健康遥测数据)"
+            if bilingual else "(No semantic health telemetry in metrics.jsonl — run was recorded before HealthStats)"
+        )
 
     return "\n".join(lines)

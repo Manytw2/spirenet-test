@@ -10,7 +10,7 @@
 > > - **时间尺度（`EXP-02` / `EXP-03`）**：`ppo.gae.macro_micro = true`、`ppo.gae.stitch_segments = false`（已正式淘汰 `stitch_segments=true`）
 > > - **Win 4060 性能配置（`EXP-04` D2）**：`2 actors × 12 envs = 24 envs`（正好为 6 角色整数倍）、`iteration_samples = 2048`、`blocking_sync = false`、`cuda_graphs = true`（`~1,015 DPS`）
 > > - **多角色混训开关（`EXP-05` 新增，单训默认关、混训全开）**：`episodes.partition_envs`、`ppo.adv_norm_by_lineup`、`ppo.balance_lineup_loss`
-> > - **中长线稳定性超参（`EXP-08` 排雷升格）**：`ppo.lr = 2e-4`、`ppo.target_kl = 0.03`（禁止在 >2,000u 长跑中使用 `lr=1e-3`）
+> > - **中长线稳定性超参（`EXP-08` 排雷升格，并在 `EXP-08v2` 实战验证）**：`ppo.lr = 2e-4`、`ppo.target_kl = 0.03`（原版 `learner.py` 为省 GPU→CPU 同步默认关闭 `target_kl`，但在本 4 层模型中长线训练中开启后几乎无吞吐损失且能有效兜底防 KL 爆炸；**禁止在 >2,000u 长跑中使用 `lr=1e-3`**）
 
 ---
 
@@ -23,7 +23,7 @@
 3. **编号与归档规范**：每个实验组按 `EXP-XX` 顺序编号，对应 1 份 `EXP-XX_<topic>.md` 日志与 `expXX_*.json` 配置文件，结束后立即更新下方「实验组记录表」。
 4. **体检仪表盘防副作用**：每次跑完不仅看目标指标（`AvgFl`/`TailFl`/`EV`），必须同时记录副作用监控指标（`CycBan%`、`Ent`、`RestH`、`CSelH`、吞吐 `DPS`）并运行 `eval_run.py --health` 检查防坍缩雷达（详见 [HEALTH_OBSERVABILITY.md](./HEALTH_OBSERVABILITY.md)）；多角色混训还必须核对**各角色步数占比**与**分角色坍缩告警**。
 5. **可回滚结论**：每个实验结束后必须给出明确结论——`保留并升格为新基线`、`回滚/淘汰` 或 `需上 CUDA 长跑复验`。
-6. **远程 Win 后台启动与跨 SSH 二次验活（`EXP-03` 踩坑教训）**：禁止在 Windows OpenSSH 会话内直接用 `Start-Process` 挂后台长跑（SSH 断开时 OpenSSH 会连带杀掉子进程树，曾导致 `EXP-03` 首次过夜空跑）。远程启动 Win 长跑**必须**通过 Windows 计划任务（`schtasks`）彻底脱离 SSH 会话，且启动后**必须另开一条独立 SSH 连接等待 10~15 秒复查**，亲眼确认 `python`/`dotnet` 进程存活且 `metrics.jsonl` / `train_state.json` 已落盘，才算启动成功。
+6. **远程 Win 后台启动与跨 SSH 二次验活（`EXP-03` / `EXP-08v2` 踩坑教训）**：禁止在 Windows OpenSSH 会话内直接用 `Start-Process` 挂后台长跑（SSH 断开时 OpenSSH 会连带杀掉子进程树）。远程启动 Win 长跑**必须**通过 Windows 计划任务（`schtasks`）彻底脱离 SSH 会话，且 **`schtasks /Run` 启动后必须立刻 `schtasks /Delete` 删除任务定义**（防止旧任务半夜自动复发双开抢显存），并另开独立 SSH 连接等待 10~15 秒复查 `python`/`dotnet` 进程数与 `metrics.jsonl` 落盘，才算启动成功。
 
 ---
 
@@ -77,5 +77,5 @@
 | **`EXP-05`** | 2026-12-15 | **Phase 4 六角色混训 vs 单训**（Win 4060 / 4 层模型 / 等算力 `3.07M` 步：单训 `6×250u` vs 混训 `1×1500u`，启用 `partition_envs + adv_norm_by_lineup + balance_lineup_loss`） | **正式对照 6:0 全胜**：6 角色步数占比锁死 `16.5%~16.8%`，`AvgFl` `10.80→12.48`（`+1.67/+15.5%`），`TailFl` `12.36→14.37`（`+2.01`），**进二幕率均值翻 2.75 倍**（`DEFECT` `17.25%`/冲至 50 层、`SILENT` `4.75x`、`FOOL` `2.24x`），`EV 0.392`、`CycBan 0.00%`。**正式确立为 Phase 4 混训标准基线** | [EXP-05_win_multichar_vs_solo.md](./EXP-05_win_multichar_vs_solo.md) |
 | **`EXP-06`** | 2026-12-15 | **Phase 3 自主删牌体检 + 消除删牌取消自环**（Mac 60u：基线 vs `tokenizer.commit_removal=true`，无静态删牌表） | 新增无评分表依赖的 `RemovalClassifier` 体检指标；开启 `commit_removal=true` 后 **`RemCan%` 从 `8.97% → 0.00%`**，`CycBan% 0.56%→0.33%`，`AvgFl 9.04→9.90`，`TailFl 10.10→11.61`，`EV 0.304→0.534`。**保留并升格为新基线** | [exp06_canonical_removal_60u.json](./exp06_canonical_removal_60u.json) |
 | **`EXP-07`** | 2026-12-15 | **直训 A10 vs A0 摸底对照**（Win 4060 / 4 层模型 / 6 角色全混训 `1,500u` / `3.07M` 步；与 `EXP-05` 严格单变量对照，仅改 `ascensions=[[10, 1.0]]`） | **实锤直训 A10 冷启动极吃力**：`AvgFl 8.66`（A0 `12.48`）、`TailFl 9.12`（后半段近乎停滞）、进二幕率均值仅 `4.27%`（95.7% 死在 1 幕，0 接触 3 幕）、**Critic `EV` 仅 `0.011`**（A0 `0.392`）且熵已掉至 `0.64`。**正式否定直训 A10，确立 `A0 → ... → A10` 稳步阶梯推进路线** | [exp07_win_multichar_a10_1500u.json](./exp07_win_multichar_a10_1500u.json) |
-| **`EXP-08`** | 2026-12-15 | **6 角色全基线 `A0 → A10` 自动阶梯推进长跑（初版）**（Win 4060 / 4 层模型 / `10,000u`，`lr=1e-3` 无 `target_kl`） | **排雷止损（7,909u 停机）**：`u=2,500` 时因 `lr=1e-3` 过高触发 `KL=0.6410` 爆炸、`GradN` 飙至 `6.68`，导致 4 角色崩盘至第 2 层（`RemCan=0.00%` 正常）。确立长线安全超参 `lr=2e-4, target_kl=0.03` | [exp08_win_multichar_a0_to_a10_10000u.json](./exp08_win_multichar_a0_to_a10_10000u.json) |
-| **`EXP-08v2`** | 2026-12-15 | **6 角色全基线 `A0 → A10` 自动阶梯推进长跑（修复版）**（Win 4060 / 4 层模型 / `10,000u`，`lr=2e-4, target_kl=0.03` + `commit_removal=true` + `ascension_curriculum`） | **运行中** — 过夜验证防崩盘稳定性与 `A0 → A10` 自动阶梯推进 | [exp08v2_win_multichar_a0_to_a10_10000u.json](./exp08v2_win_multichar_a0_to_a10_10000u.json) |
+| **`EXP-08`** | 2026-12-16 | **6 角色全基线 `A0 → A10` 长跑摸底**（Win 4060 / 4 层模型 / `10,000u` / `20.5M` 步，`lr=2e-4, target_kl=0.03` + `commit_removal=true` + `ascension_curriculum`） | **全程零崩盘完成（100%）**：`EV=0.840`、`KL=0.0053`、`DPS=2,546`，累计 `102,901` 局打出 **`11` 局通关**（`DEFECT 9`、`IRONCLAD 2`），尾段 5/6 角色均层破 20 并摸到 48 层（`DEFECT AvgFl 29.02 / Act2 96.7%`），未达 10% 胜率升 A1 门槛。体检精准暴露 3 个长线瓶颈（`Ent=0.18` 偏低）：**① 死时揣 `2.66` 瓶药水但 `use_potion=0%`；② 5 角色 `CARD_REWARD` 锁死 `pick 97%~100%`；③ `REST` 几乎 `0%` 锻造（92% 回血）** | [exp08v2_win_multichar_a0_to_a10_10000u.json](./exp08v2_win_multichar_a0_to_a10_10000u.json) |
+| **`EXP-09`** | 2026-12-16 | **去除血量势能塑形长跑对照**（Win 4060 / 4 层模型 / `25,000u` / `51.2M` 步；与 `EXP-08` 严格单变量对照，仅设 `rewards.hp_coef = 0.0`） | **运行中** — 过夜 7h 验证去掉 `hp_shaping` 后营火锻造（`smith`）能否自发涌现，并在 `10,000u` 与 `EXP-08` 1:1 对比、后半程冲刺高胜率与 A1 | [exp09_win_multichar_no_hp_shaping_25000u.json](./exp09_win_multichar_no_hp_shaping_25000u.json) |
