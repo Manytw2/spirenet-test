@@ -1,0 +1,18 @@
+{
+ "version": 1,
+ "lineups": [
+  [
+   "IRONCLAD",
+   1.0
+  ]
+ ],
+ "ascensions": [
+  [
+   0,
+   1.0
+  ]
+ ],
+ "lineup_ascensions": [],
+ "source": "refactor/runs/EXP-04-solo-ironclad-5u/sampling.json",
+ "t": 1797327819.153674
+}

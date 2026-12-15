@@ -89,6 +89,51 @@ class TokenizerLike(Protocol):
 # =========================================================================== config
 
 
+def _normalize_advantages(
+    adv: np.ndarray,
+    pol: np.ndarray,
+    characters: np.ndarray,
+    *,
+    adv_norm: bool,
+    by_lineup: bool,
+    balance_loss: bool,
+    min_group: int = 8,
+) -> np.ndarray:
+    """Normalize advantages (optionally per lineup group) and optionally apply equal-lineup policy loss weights."""
+    keys: np.ndarray | None = None
+    if (by_lineup or balance_loss) and len(adv) > 0:
+        c = characters.astype(np.int64, copy=False)
+        keys = c[:, 0] | (c[:, 1] << 16) | (c[:, 2] << 32) | (c[:, 3] << 48)
+    if adv_norm and pol.sum() > 1:
+        if by_lineup and keys is not None:
+            g_mean = float(adv[pol].mean())
+            g_std = float(adv[pol].std()) + 1e-8
+            out = adv.astype(np.float32, copy=True)
+            for k in np.unique(keys):
+                g = keys == k
+                m = pol & g
+                if int(m.sum()) >= min_group:
+                    out[g] = (adv[g] - adv[m].mean()) / (adv[m].std() + 1e-8)
+                else:
+                    out[g] = (adv[g] - g_mean) / g_std
+            adv = out
+        else:
+            a = adv[pol]
+            adv = (adv - a.mean()) / (a.std() + 1e-8)
+    if balance_loss and keys is not None and pol.sum() > 0:
+        active = np.unique(keys[pol])
+        n_groups = len(active)
+        if n_groups > 1:
+            n_pol = float(pol.sum())
+            w = np.ones(len(adv), dtype=np.float32)
+            for k in active:
+                g = keys == k
+                n_g = float((pol & g).sum())
+                w[g] = n_pol / (n_groups * n_g)
+            adv = adv * w
+    return adv.astype(np.float32, copy=False)
+
+
 @dataclass(frozen=True)
 class PPOConfig:
     # iteration structure
@@ -99,6 +144,8 @@ class PPOConfig:
     # surrogate / regularisers
     clip: float = 0.2
     adv_norm: bool = True
+    adv_norm_by_lineup: bool = False  # normalize advantages independently per lineup group (multi-character training)
+    balance_lineup_loss: bool = False  # scale policy advantages so each active lineup contributes equal policy loss weight
     ent_coef: float = 0.01
     ent_coef_by_kind: tuple[tuple[int, float], ...] = ()  # (Kind, coef) overrides
     # Divide a sample's entropy coefficient by its episode's seat count. One controller decision of an n-seat game
@@ -1187,9 +1234,12 @@ class Learner:
             if crit_stats is None and self._plan_teach and prepared.plan_teach_bonus != actual_pb:
                 adv = self._policy_advantages(rb, actual_pb)
                 pol_base = masks["pol"]
-                if cfg.adv_norm and pol_base.sum() > 1:
-                    a_p = adv[pol_base]
-                    adv = (adv - a_p.mean()) / (a_p.std() + 1e-8)
+                adv = _normalize_advantages(
+                    adv, pol_base, rb.characters,
+                    adv_norm=cfg.adv_norm,
+                    by_lineup=cfg.adv_norm_by_lineup,
+                    balance_loss=cfg.balance_lineup_loss,
+                )
                 pf = pf.copy()
                 pf[:, C_ADV] = adv
             if pol_keep is not None:
@@ -1643,9 +1693,12 @@ class Learner:
         temps, combat, _ = self._temps(rb)
         adv = self._policy_advantages(rb, plan_bonus)
         pol = rb.n_legal > 1
-        if cfg.adv_norm and pol.sum() > 1:
-            a = adv[pol]
-            adv = (adv - a.mean()) / (a.std() + 1e-8)
+        adv = _normalize_advantages(
+            adv, pol, rb.characters,
+            adv_norm=cfg.adv_norm,
+            by_lineup=cfg.adv_norm_by_lineup,
+            balance_loss=cfg.balance_lineup_loss,
+        )
         n = len(rb)
         pf = np.empty((n, NF if cfg.critic is None else NF_CRITIC), np.float32)
         col = PF_COLS.index
@@ -2079,9 +2132,12 @@ class Learner:
         temps, combat = self._temperature(rb)
         adv = self._policy_advantages(rb, plan_bonus)
         pol = rb.n_legal > 1
-        if cfg.adv_norm and pol.sum() > 1:
-            a = adv[pol]
-            adv = (adv - a.mean()) / (a.std() + 1e-8)
+        adv = _normalize_advantages(
+            adv, pol, rb.characters,
+            adv_norm=cfg.adv_norm,
+            by_lineup=cfg.adv_norm_by_lineup,
+            balance_loss=cfg.balance_lineup_loss,
+        )
         d = self.device
 
         def t(x: np.ndarray, dtype: torch.dtype = torch.float32) -> Tensor:

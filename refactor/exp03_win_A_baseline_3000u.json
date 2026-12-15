@@ -1,0 +1,65 @@
+{
+  "run_name": "EXP-03-A-baseline-3000u",
+  "run_root": "refactor/runs",
+  "topology": "processes",
+  "seed": 20261214,
+  "max_updates": 3000,
+  "vocab": "host",
+  "catalog": "host",
+  "metrics_interval_s": 10.0,
+  "tokenizer": {
+    "cycle_ban": true,
+    "commit_select": true
+  },
+  "model": {
+    "override": {
+      "d_model": 256,
+      "n_layers": 4,
+      "n_heads": 4,
+      "d_ff": 512,
+      "d_id": 64,
+      "d_cond": 64,
+      "d_static": 128
+    }
+  },
+  "ppo": {
+    "epochs": 1,
+    "minibatch": 512,
+    "micro_batch": 256,
+    "lr": 0.001,
+    "ent_coef": 0.006,
+    "gae": {
+      "macro_micro": false,
+      "stitch_segments": false
+    }
+  },
+  "rollout": {
+    "segment_len": 128
+  },
+  "episodes": {
+    "lineups": [
+      ["IRONCLAD", 1.0]
+    ],
+    "ascensions": [
+      [0, 1.0]
+    ]
+  },
+  "hosts": {
+    "real": true,
+    "real_config": "D:/dev/spirenet/refactor/win_host.toml",
+    "transport": "stdio",
+    "envs_per_actor": 12,
+    "canonical_rest": false
+  },
+  "actor": {
+    "device": "cuda",
+    "compile": false
+  },
+  "learner": {
+    "device": "cuda",
+    "iteration_samples": 1024,
+    "ring_capacity_samples": 16384,
+    "compile": false,
+    "cuda_graphs": false
+  }
+}

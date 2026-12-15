@@ -265,6 +265,7 @@ class EpisodeDist:
     ascensions: tuple[tuple[int, float], ...] = ((0, 1.0),)
     seeds: Literal["rng", "csprng", "host"] = "rng"
     lineup_ascensions: tuple[tuple[str, tuple[tuple[int, float], ...]], ...] = ()
+    partition_envs: bool = False  # deterministically assign env_id % len(lineups) so each lineup gets equal host slots
 
     def __post_init__(self) -> None:
         lineups = tuple((canonical_lineup(name), weight) for name, weight in self.lineups)
@@ -348,7 +349,7 @@ def validate_distribution(data: Mapping[str, Any], vocab: Vocab, base: EpisodeDi
     # the dataclass refuses duplicate lineups and ascension lists of lineups that are not sampled (ValueError)
     return EpisodeDist(lineups=tuple((str(n), w) for n, w in lineups),
                        ascensions=ascension_pairs("ascensions", base.ascensions), seeds=base.seeds,
-                       lineup_ascensions=lineup_ascensions)
+                       lineup_ascensions=lineup_ascensions, partition_envs=base.partition_envs)
 
 
 class EpisodeSampler:
@@ -414,7 +415,10 @@ class EpisodeSampler:
     def next_job(self, env_id: int) -> EpisodeJob:
         if self.weights_file is not None and time.monotonic() - self._t_poll >= self.poll_s:
             self.reload()
-        i = int(self.rng.choice(len(self.lineups), p=self.p_lineup))
+        if self.dist.partition_envs:
+            i = env_id % len(self.lineups)
+        else:
+            i = int(self.rng.choice(len(self.lineups), p=self.p_lineup))
         name, chars = self.lineups[i]
         ascensions, p_asc = self.asc_by_lineup[i]
         asc = ascensions[int(self.rng.choice(len(ascensions), p=p_asc))]

@@ -1,0 +1,15 @@
+{
+ "comment": "training sampling weights; edit and save - the supervisor applies valid changes within 30 s (see notes/l1-runbook.md)",
+ "lineups": [
+  [
+   "NECROBINDER",
+   1.0
+  ]
+ ],
+ "ascensions": [
+  [
+   0,
+   1.0
+  ]
+ ]
+}

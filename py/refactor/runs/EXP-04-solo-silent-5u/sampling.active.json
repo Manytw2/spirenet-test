@@ -1,0 +1,18 @@
+{
+ "version": 1,
+ "lineups": [
+  [
+   "SILENT",
+   1.0
+  ]
+ ],
+ "ascensions": [
+  [
+   0,
+   1.0
+  ]
+ ],
+ "lineup_ascensions": [],
+ "source": "refactor/runs/EXP-04-solo-silent-5u/sampling.json",
+ "t": 1797327834.1953752
+}

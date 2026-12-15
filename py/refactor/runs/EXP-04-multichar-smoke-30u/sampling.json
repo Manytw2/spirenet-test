@@ -1,0 +1,35 @@
+{
+ "comment": "training sampling weights; edit and save - the supervisor applies valid changes within 30 s (see notes/l1-runbook.md)",
+ "lineups": [
+  [
+   "IRONCLAD",
+   1.0
+  ],
+  [
+   "SILENT",
+   1.0
+  ],
+  [
+   "DEFECT",
+   1.0
+  ],
+  [
+   "REGENT",
+   1.0
+  ],
+  [
+   "NECROBINDER",
+   1.0
+  ],
+  [
+   "FOOL",
+   1.0
+  ]
+ ],
+ "ascensions": [
+  [
+   0,
+   1.0
+  ]
+ ]
+}

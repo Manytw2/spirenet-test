@@ -1,0 +1,79 @@
+2026-12-14 23:27:03,038 --- started pid 31187: dotnet /Users/daydream/dev/spirenet/host/SpireHost.Obs/bin/Release/net9.0/SpireHost.Obs.dll --serve --max-decisions 20000
+2026-12-14 23:27:03,433 --- failure: smoke0: broken stdout framing: message length 3903819749 exceeds limit 367560 (returncode=None)
+2026-12-14 23:27:03,434 无法执行，因为找不到指定的命令或文件。
+2026-12-14 23:27:03,448 --- started pid 31188: dotnet /Users/daydream/dev/spirenet/host/SpireHost.Obs/bin/Release/net9.0/SpireHost.Obs.dll --serve --max-decisions 20000
+2026-12-14 23:27:03,652 --- failure: smoke0: broken stdout framing: message length 3903819749 exceeds limit 367560 (returncode=None)
+2026-12-14 23:27:03,652 无法执行，因为找不到指定的命令或文件。
+2026-12-14 23:27:03,666 --- started pid 31200: dotnet /Users/daydream/dev/spirenet/host/SpireHost.Obs/bin/Release/net9.0/SpireHost.Obs.dll --serve --max-decisions 20000
+2026-12-14 23:27:03,894 --- failure: smoke0: broken stdout framing: message length 3903819749 exceeds limit 367560 (returncode=None)
+2026-12-14 23:27:03,894 无法执行，因为找不到指定的命令或文件。
+2026-12-14 23:27:03,910 --- started pid 31205: dotnet /Users/daydream/dev/spirenet/host/SpireHost.Obs/bin/Release/net9.0/SpireHost.Obs.dll --serve --max-decisions 20000
+2026-12-14 23:27:04,119 无法执行，因为找不到指定的命令或文件。
+2026-12-14 23:27:04,119 --- failure: smoke0: broken stdout framing: message length 3903819749 exceeds limit 367560 (returncode=None)
+2026-12-14 23:27:04,132 --- started pid 31206: dotnet /Users/daydream/dev/spirenet/host/SpireHost.Obs/bin/Release/net9.0/SpireHost.Obs.dll --serve --max-decisions 20000
+2026-12-14 23:27:04,338 --- failure: smoke0: broken stdout framing: message length 3903819749 exceeds limit 367560 (returncode=None)
+2026-12-14 23:27:04,338 无法执行，因为找不到指定的命令或文件。
+2026-12-14 23:27:04,352 --- started pid 31207: dotnet /Users/daydream/dev/spirenet/host/SpireHost.Obs/bin/Release/net9.0/SpireHost.Obs.dll --serve --max-decisions 20000
+2026-12-14 23:27:04,559 无法执行，因为找不到指定的命令或文件。
+2026-12-14 23:27:15,761 --- started pid 31474: dotnet /Users/daydream/dev/spirenet/host/SpireHost.Obs/bin/Release/net9.0/SpireHost.Obs.dll --serve --max-decisions 20000
+2026-12-14 23:27:15,764 A fatal error was encountered. The library 'libhostpolicy.dylib' required to execute the application was not found in '/Users/daydream/dev/spirenet/host/out/bin/SpireHost.Obs/release/'.
+2026-12-14 23:27:15,764 Failed to run as a self-contained app.
+2026-12-14 23:27:15,764   - The application was run as a self-contained app because '/Users/daydream/dev/spirenet/host/out/bin/SpireHost.Obs/release/SpireHost.Obs.runtimeconfig.json' was not found.
+2026-12-14 23:27:15,764 --- failure: smoke0: stdout closed (returncode=131)
+2026-12-14 23:27:15,765   - If this should be a framework-dependent app, add the '/Users/daydream/dev/spirenet/host/out/bin/SpireHost.Obs/release/SpireHost.Obs.runtimeconfig.json' file and specify the appropriate framework.
+2026-12-14 23:27:15,770 --- started pid 31475: dotnet /Users/daydream/dev/spirenet/host/SpireHost.Obs/bin/Release/net9.0/SpireHost.Obs.dll --serve --max-decisions 20000
+2026-12-14 23:27:15,771 A fatal error was encountered. The library 'libhostpolicy.dylib' required to execute the application was not found in '/Users/daydream/dev/spirenet/host/out/bin/SpireHost.Obs/release/'.
+2026-12-14 23:27:15,771 Failed to run as a self-contained app.
+2026-12-14 23:27:15,771   - The application was run as a self-contained app because '/Users/daydream/dev/spirenet/host/out/bin/SpireHost.Obs/release/SpireHost.Obs.runtimeconfig.json' was not found.
+2026-12-14 23:27:15,771   - If this should be a framework-dependent app, add the '/Users/daydream/dev/spirenet/host/out/bin/SpireHost.Obs/release/SpireHost.Obs.runtimeconfig.json' file and specify the appropriate framework.
+2026-12-14 23:27:15,771 --- failure: smoke0: stdout closed (returncode=131)
+2026-12-14 23:27:15,776 --- started pid 31476: dotnet /Users/daydream/dev/spirenet/host/SpireHost.Obs/bin/Release/net9.0/SpireHost.Obs.dll --serve --max-decisions 20000
+2026-12-14 23:27:15,778 A fatal error was encountered. The library 'libhostpolicy.dylib' required to execute the application was not found in '/Users/daydream/dev/spirenet/host/out/bin/SpireHost.Obs/release/'.
+2026-12-14 23:27:15,778 Failed to run as a self-contained app.
+2026-12-14 23:27:15,778   - The application was run as a self-contained app because '/Users/daydream/dev/spirenet/host/out/bin/SpireHost.Obs/release/SpireHost.Obs.runtimeconfig.json' was not found.
+2026-12-14 23:27:15,778 --- failure: smoke0: stdout closed (returncode=131)
+2026-12-14 23:27:15,778   - If this should be a framework-dependent app, add the '/Users/daydream/dev/spirenet/host/out/bin/SpireHost.Obs/release/SpireHost.Obs.runtimeconfig.json' file and specify the appropriate framework.
+2026-12-14 23:27:15,783 --- started pid 31477: dotnet /Users/daydream/dev/spirenet/host/SpireHost.Obs/bin/Release/net9.0/SpireHost.Obs.dll --serve --max-decisions 20000
+2026-12-14 23:27:15,784 A fatal error was encountered. The library 'libhostpolicy.dylib' required to execute the application was not found in '/Users/daydream/dev/spirenet/host/out/bin/SpireHost.Obs/release/'.
+2026-12-14 23:27:15,784 Failed to run as a self-contained app.
+2026-12-14 23:27:15,784   - The application was run as a self-contained app because '/Users/daydream/dev/spirenet/host/out/bin/SpireHost.Obs/release/SpireHost.Obs.runtimeconfig.json' was not found.
+2026-12-14 23:27:15,784 --- failure: smoke0: stdout closed (returncode=131)
+2026-12-14 23:27:15,784   - If this should be a framework-dependent app, add the '/Users/daydream/dev/spirenet/host/out/bin/SpireHost.Obs/release/SpireHost.Obs.runtimeconfig.json' file and specify the appropriate framework.
+2026-12-14 23:27:15,790 --- started pid 31478: dotnet /Users/daydream/dev/spirenet/host/SpireHost.Obs/bin/Release/net9.0/SpireHost.Obs.dll --serve --max-decisions 20000
+2026-12-14 23:27:15,791 A fatal error was encountered. The library 'libhostpolicy.dylib' required to execute the application was not found in '/Users/daydream/dev/spirenet/host/out/bin/SpireHost.Obs/release/'.
+2026-12-14 23:27:15,791 Failed to run as a self-contained app.
+2026-12-14 23:27:15,791   - The application was run as a self-contained app because '/Users/daydream/dev/spirenet/host/out/bin/SpireHost.Obs/release/SpireHost.Obs.runtimeconfig.json' was not found.
+2026-12-14 23:27:15,791 --- failure: smoke0: stdout closed (returncode=131)
+2026-12-14 23:27:15,792   - If this should be a framework-dependent app, add the '/Users/daydream/dev/spirenet/host/out/bin/SpireHost.Obs/release/SpireHost.Obs.runtimeconfig.json' file and specify the appropriate framework.
+2026-12-14 23:27:15,799 --- started pid 31479: dotnet /Users/daydream/dev/spirenet/host/SpireHost.Obs/bin/Release/net9.0/SpireHost.Obs.dll --serve --max-decisions 20000
+2026-12-14 23:27:15,800 A fatal error was encountered. The library 'libhostpolicy.dylib' required to execute the application was not found in '/Users/daydream/dev/spirenet/host/out/bin/SpireHost.Obs/release/'.
+2026-12-14 23:27:15,800 Failed to run as a self-contained app.
+2026-12-14 23:27:15,800   - The application was run as a self-contained app because '/Users/daydream/dev/spirenet/host/out/bin/SpireHost.Obs/release/SpireHost.Obs.runtimeconfig.json' was not found.
+2026-12-14 23:27:15,801   - If this should be a framework-dependent app, add the '/Users/daydream/dev/spirenet/host/out/bin/SpireHost.Obs/release/SpireHost.Obs.runtimeconfig.json' file and specify the appropriate framework.
+2026-12-14 23:27:30,178 --- started pid 31793: dotnet /Users/daydream/dev/spirenet/host/out/bin/SpireHost/release/SpireHost.dll --serve --max-decisions 20000
+2026-12-14 23:27:30,306 SentryGodotInitializer: Sentry GDExtension not loaded in this process; skipping. If you see this in a running game (not during project export or IDE script analysis), check Godot's log for extension load failures.
+2026-12-14 23:27:31,182 SPIREHOST_FATAL startup: VocabularyException: vocabulary /Users/daydream/dev/spirenet/host/out/bin/SpireHost/release/vocab/vocab.json was exported from sts2.dll ddceb87905b6096deb7be975922e24a53992453675df26df545b1c46b1826c5d, the loaded game is ae309f852fb69204a59c04b7b5af63acc839829c65c1349777621ce616e65310
+2026-12-14 23:27:31,188 --- failure: smoke0: stdout closed (returncode=3)
+2026-12-14 23:27:31,194 --- started pid 31834: dotnet /Users/daydream/dev/spirenet/host/out/bin/SpireHost/release/SpireHost.dll --serve --max-decisions 20000
+2026-12-14 23:27:31,237 SentryGodotInitializer: Sentry GDExtension not loaded in this process; skipping. If you see this in a running game (not during project export or IDE script analysis), check Godot's log for extension load failures.
+2026-12-14 23:27:31,994 SPIREHOST_FATAL startup: VocabularyException: vocabulary /Users/daydream/dev/spirenet/host/out/bin/SpireHost/release/vocab/vocab.json was exported from sts2.dll ddceb87905b6096deb7be975922e24a53992453675df26df545b1c46b1826c5d, the loaded game is ae309f852fb69204a59c04b7b5af63acc839829c65c1349777621ce616e65310
+2026-12-14 23:27:31,999 --- failure: smoke0: stdout closed (returncode=3)
+2026-12-14 23:27:32,005 --- started pid 31850: dotnet /Users/daydream/dev/spirenet/host/out/bin/SpireHost/release/SpireHost.dll --serve --max-decisions 20000
+2026-12-14 23:27:32,049 SentryGodotInitializer: Sentry GDExtension not loaded in this process; skipping. If you see this in a running game (not during project export or IDE script analysis), check Godot's log for extension load failures.
+2026-12-14 23:27:32,803 SPIREHOST_FATAL startup: VocabularyException: vocabulary /Users/daydream/dev/spirenet/host/out/bin/SpireHost/release/vocab/vocab.json was exported from sts2.dll ddceb87905b6096deb7be975922e24a53992453675df26df545b1c46b1826c5d, the loaded game is ae309f852fb69204a59c04b7b5af63acc839829c65c1349777621ce616e65310
+2026-12-14 23:27:32,809 --- failure: smoke0: stdout closed (returncode=3)
+2026-12-14 23:27:32,815 --- started pid 31868: dotnet /Users/daydream/dev/spirenet/host/out/bin/SpireHost/release/SpireHost.dll --serve --max-decisions 20000
+2026-12-14 23:27:32,858 SentryGodotInitializer: Sentry GDExtension not loaded in this process; skipping. If you see this in a running game (not during project export or IDE script analysis), check Godot's log for extension load failures.
+2026-12-14 23:27:33,704 SPIREHOST_FATAL startup: VocabularyException: vocabulary /Users/daydream/dev/spirenet/host/out/bin/SpireHost/release/vocab/vocab.json was exported from sts2.dll ddceb87905b6096deb7be975922e24a53992453675df26df545b1c46b1826c5d, the loaded game is ae309f852fb69204a59c04b7b5af63acc839829c65c1349777621ce616e65310
+2026-12-14 23:27:33,710 --- failure: smoke0: stdout closed (returncode=3)
+2026-12-14 23:27:33,715 --- started pid 31887: dotnet /Users/daydream/dev/spirenet/host/out/bin/SpireHost/release/SpireHost.dll --serve --max-decisions 20000
+2026-12-14 23:27:33,758 SentryGodotInitializer: Sentry GDExtension not loaded in this process; skipping. If you see this in a running game (not during project export or IDE script analysis), check Godot's log for extension load failures.
+2026-12-14 23:27:34,512 SPIREHOST_FATAL startup: VocabularyException: vocabulary /Users/daydream/dev/spirenet/host/out/bin/SpireHost/release/vocab/vocab.json was exported from sts2.dll ddceb87905b6096deb7be975922e24a53992453675df26df545b1c46b1826c5d, the loaded game is ae309f852fb69204a59c04b7b5af63acc839829c65c1349777621ce616e65310
+2026-12-14 23:27:34,518 --- failure: smoke0: stdout closed (returncode=3)
+2026-12-14 23:27:34,526 --- started pid 31903: dotnet /Users/daydream/dev/spirenet/host/out/bin/SpireHost/release/SpireHost.dll --serve --max-decisions 20000
+2026-12-14 23:27:34,566 SentryGodotInitializer: Sentry GDExtension not loaded in this process; skipping. If you see this in a running game (not during project export or IDE script analysis), check Godot's log for extension load failures.
+2026-12-14 23:27:35,323 SPIREHOST_FATAL startup: VocabularyException: vocabulary /Users/daydream/dev/spirenet/host/out/bin/SpireHost/release/vocab/vocab.json was exported from sts2.dll ddceb87905b6096deb7be975922e24a53992453675df26df545b1c46b1826c5d, the loaded game is ae309f852fb69204a59c04b7b5af63acc839829c65c1349777621ce616e65310
+2026-12-14 23:27:50,283 --- started pid 32266: dotnet /Users/daydream/dev/spirenet/host/out/bin/SpireHost/release/SpireHost.dll --serve --max-decisions 20000
+2026-12-14 23:27:50,424 SentryGodotInitializer: Sentry GDExtension not loaded in this process; skipping. If you see this in a running game (not during project export or IDE script analysis), check Godot's log for extension load failures.
+2026-12-14 23:27:51,655 [obs] serving on stdio; vocab /Users/daydream/dev/spirenet/host/out/bin/SpireHost/release/vocab/vocab.json hash 0x18E7D3FD, catalog hash 0x673FDD9A
+2026-12-14 23:27:52,933 [obs] serve done: exit 0, 5 episodes (0 win, 5 loss, 0 truncated, 0 aborted, 0 abandoned), 297 decisions, 0 errors, debug episodes 0, debug RESETs refused 0, 1.3 s wall, 1.1 s cpu; encoder 302 frames, mean 260.9 us, order violations 0, choice order 0, unmapped refs 0, overflows 0, UNK lookups 0

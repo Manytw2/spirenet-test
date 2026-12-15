@@ -1,0 +1,4 @@
+2026-12-15 17:43:55,916 --- started pid 25406: /usr/local/share/dotnet/dotnet /Users/daydream/dev/spirenet/host/out/bin/SpireHost/release/SpireHost.dll --serve
+2026-12-15 17:43:55,969 SentryGodotInitializer: Sentry GDExtension not loaded in this process; skipping. If you see this in a running game (not during project export or IDE script analysis), check Godot's log for extension load failures.
+2026-12-15 17:43:57,595 [obs] serving on stdio; vocab /Users/daydream/dev/spirenet/host/out/bin/SpireHost/release/vocab/vocab.json hash 0x18E7D3FD, catalog hash 0x673FDD9A
+2026-12-15 17:44:07,817 [obs] serve done: exit 0, 12 episodes (0 win, 11 loss, 0 truncated, 0 aborted, 0 abandoned), 916 decisions, 0 errors, debug episodes 0, debug RESETs refused 0, 10.2 s wall, 3.9 s cpu; encoder 927 frames, mean 238.5 us, order violations 0, choice order 0, unmapped refs 0, overflows 0, UNK lookups 0
