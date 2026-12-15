@@ -30,6 +30,7 @@ heart-beating (its in-flight episodes are counted as lost); a dead learner stops
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import dataclasses
 import json
 import multiprocessing as mp
