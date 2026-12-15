@@ -10,6 +10,7 @@
 > > - **时间尺度（`EXP-02` / `EXP-03`）**：`ppo.gae.macro_micro = true`、`ppo.gae.stitch_segments = false`（已正式淘汰 `stitch_segments=true`）
 > > - **Win 4060 性能配置（`EXP-04` D2）**：`2 actors × 12 envs = 24 envs`（正好为 6 角色整数倍）、`iteration_samples = 2048`、`blocking_sync = false`、`cuda_graphs = true`（`~1,015 DPS`）
 > > - **多角色混训开关（`EXP-05` 新增，单训默认关、混训全开）**：`episodes.partition_envs`、`ppo.adv_norm_by_lineup`、`ppo.balance_lineup_loss`
+> > - **中长线稳定性超参（`EXP-08` 排雷升格）**：`ppo.lr = 2e-4`、`ppo.target_kl = 0.03`（禁止在 >2,000u 长跑中使用 `lr=1e-3`）
 
 ---
 
@@ -76,4 +77,5 @@
 | **`EXP-05`** | 2026-12-15 | **Phase 4 六角色混训 vs 单训**（Win 4060 / 4 层模型 / 等算力 `3.07M` 步：单训 `6×250u` vs 混训 `1×1500u`，启用 `partition_envs + adv_norm_by_lineup + balance_lineup_loss`） | **正式对照 6:0 全胜**：6 角色步数占比锁死 `16.5%~16.8%`，`AvgFl` `10.80→12.48`（`+1.67/+15.5%`），`TailFl` `12.36→14.37`（`+2.01`），**进二幕率均值翻 2.75 倍**（`DEFECT` `17.25%`/冲至 50 层、`SILENT` `4.75x`、`FOOL` `2.24x`），`EV 0.392`、`CycBan 0.00%`。**正式确立为 Phase 4 混训标准基线** | [EXP-05_win_multichar_vs_solo.md](./EXP-05_win_multichar_vs_solo.md) |
 | **`EXP-06`** | 2026-12-15 | **Phase 3 自主删牌体检 + 消除删牌取消自环**（Mac 60u：基线 vs `tokenizer.commit_removal=true`，无静态删牌表） | 新增无评分表依赖的 `RemovalClassifier` 体检指标；开启 `commit_removal=true` 后 **`RemCan%` 从 `8.97% → 0.00%`**，`CycBan% 0.56%→0.33%`，`AvgFl 9.04→9.90`，`TailFl 10.10→11.61`，`EV 0.304→0.534`。**保留并升格为新基线** | [exp06_canonical_removal_60u.json](./exp06_canonical_removal_60u.json) |
 | **`EXP-07`** | 2026-12-15 | **直训 A10 vs A0 摸底对照**（Win 4060 / 4 层模型 / 6 角色全混训 `1,500u` / `3.07M` 步；与 `EXP-05` 严格单变量对照，仅改 `ascensions=[[10, 1.0]]`） | **实锤直训 A10 冷启动极吃力**：`AvgFl 8.66`（A0 `12.48`）、`TailFl 9.12`（后半段近乎停滞）、进二幕率均值仅 `4.27%`（95.7% 死在 1 幕，0 接触 3 幕）、**Critic `EV` 仅 `0.011`**（A0 `0.392`）且熵已掉至 `0.64`。**正式否定直训 A10，确立 `A0 → ... → A10` 稳步阶梯推进路线** | [exp07_win_multichar_a10_1500u.json](./exp07_win_multichar_a10_1500u.json) |
-| **`EXP-08`** | 2026-12-15 | **6 角色全基线 `A0 → A10` 自动阶梯推进长跑**（Win 4060 / 4 层模型 / `10,000u` / `20.5M` 步；全套 `EXP-01~06` 基线含 `commit_removal=true` + `ascension_curriculum`：`wr>=10%, win=300, min_u=500`） | **运行中** — 验证自动阶梯推进与全套最新基线中长线连通性 | [exp08_win_multichar_a0_to_a10_10000u.json](./exp08_win_multichar_a0_to_a10_10000u.json) |
+| **`EXP-08`** | 2026-12-15 | **6 角色全基线 `A0 → A10` 自动阶梯推进长跑（初版）**（Win 4060 / 4 层模型 / `10,000u`，`lr=1e-3` 无 `target_kl`） | **排雷止损（7,909u 停机）**：`u=2,500` 时因 `lr=1e-3` 过高触发 `KL=0.6410` 爆炸、`GradN` 飙至 `6.68`，导致 4 角色崩盘至第 2 层（`RemCan=0.00%` 正常）。确立长线安全超参 `lr=2e-4, target_kl=0.03` | [exp08_win_multichar_a0_to_a10_10000u.json](./exp08_win_multichar_a0_to_a10_10000u.json) |
+| **`EXP-08v2`** | 2026-12-15 | **6 角色全基线 `A0 → A10` 自动阶梯推进长跑（修复版）**（Win 4060 / 4 层模型 / `10,000u`，`lr=2e-4, target_kl=0.03` + `commit_removal=true` + `ascension_curriculum`） | **运行中** — 过夜验证防崩盘稳定性与 `A0 → A10` 自动阶梯推进 | [exp08v2_win_multichar_a0_to_a10_10000u.json](./exp08v2_win_multichar_a0_to_a10_10000u.json) |
