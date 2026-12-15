@@ -2616,6 +2616,7 @@ class Learner:
             "sample_share_by_kind": {Kind(int(k)).name: float(n / len(rb.kinds)) for k, n in zip(kinds, counts)},
             "adv_mean": float(rb.advantages.mean()), "adv_std": float(rb.advantages.std()),
             "return_mean": float(rb.returns.mean()), "value_mean": float(rb.values.mean()),
+            "value_std": float(rb.values.std()),
             "reward_mean": float(rb.rewards.mean()),
             "frac_single_action": float((rb.n_legal <= 1).mean()),
             "staleness_mean": float(rb.staleness.mean()), "staleness_max": int(rb.staleness.max()),

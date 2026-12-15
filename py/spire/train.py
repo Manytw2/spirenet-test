@@ -88,6 +88,7 @@ from .metrics import (
     percentiles,
     win_decision_percentiles,
 )
+from .health import merge_health_stats
 from .critic import CriticConfig, carries_hidden, training_reset_flags
 from .model import PRESETS, ModelConfig, SpireNet, model_config_dict
 from .pipes import new_mux
@@ -309,6 +310,17 @@ class EvalSection:
 
 
 @dataclass(frozen=True)
+class AscensionCurriculumConfig:
+    """Performance-gated auto-curriculum: step ascension +1 when recent win rate hits threshold."""
+    enabled: bool = False
+    start: int = 0
+    target: int = 10
+    window_episodes: int = 300
+    win_rate_threshold: float = 0.10
+    min_updates: int = 500
+
+
+@dataclass(frozen=True)
 class TrainConfig:
     run_name: str
     run_root: str = str(REPO / "runs")
@@ -345,6 +357,7 @@ class TrainConfig:
     hard_case: HardCaseConfig = field(default_factory=HardCaseConfig)
     # per-episode random card ban (spire.random_ban): default OFF (omitted from config_dict).
     random_ban: RandomBanConfig = field(default_factory=RandomBanConfig)
+    ascension_curriculum: AscensionCurriculumConfig = field(default_factory=AscensionCurriculumConfig)
     # live sampling weights: the supervisor re-reads this JSON file ({"lineups": [[name, w], ...], "ascensions":
     # [[asc, w], ...]}; relative paths are inside the run directory) every sampling_poll_s, validates it, logs the
     # change and publishes it to the actors (sampling.active.json); an invalid file is rejected and logged
@@ -1873,8 +1886,13 @@ class Aggregator:
         self.hard_case: HardCaseAggregator | None = (
             HardCaseAggregator(totals.get("hard_case")) if cfg.hard_case.on else None
         )
-        # removal rule: lineup -> [finished episodes, rule steps, removed curse / strike / defend / other]
-        self.removal: dict[str, list[int]] | None = {} if cfg.tokenizer.removal_rule else None
+        # removal telemetry (always on): lineup -> [finished episodes, steps, cancel, curse, strike, defend, other]
+        self.removal: dict[str, list[int]] | None = {}
+        ac = cfg.ascension_curriculum
+        ac_state = totals.get("ascension_curriculum", {}) if isinstance(totals, dict) else {}
+        self.asc_cur: int = int(ac_state.get("cur", ac.start))
+        self.asc_last_upd: int = int(ac_state.get("last_upd", 0))
+        self.asc_window: deque[int] = deque(maxlen=max(1, ac.window_episodes))
 
     def handle(self, kind: str, slot: int, payload: dict[str, Any]) -> None:
         t = self.totals
@@ -1903,11 +1921,19 @@ class Aggregator:
                 lengths[length] = lengths.get(length, 0) + 1
             if rec.result in COUNTED:  # games played to a TERMINAL frame: wins, deaths, host truncations
                 t["games"] += 1
+                if self.cfg.ascension_curriculum.enabled and rec.ep_source in ("", "normal") and rec.ascension == self.asc_cur:
+                    self.asc_window.append(1 if rec.result == "win" else 0)
             if rec.result not in FINISHED:
                 t[rec.result] = t.get(rec.result, 0) + 1
-            elif self.removal is not None:
-                r = self.removal.setdefault(rec.lineup, [0] * 6)
-                for i, x in enumerate((1, rec.removal["steps"], *(rec.removal[c] for c in REMOVAL_CLASSES))):
+            elif self.removal is not None and rec.removal:
+                r = self.removal.setdefault(rec.lineup, [0] * 7)
+                vals = (
+                    1,
+                    rec.removal.get("steps", 0),
+                    rec.removal.get("cancel", 0),
+                    *(rec.removal.get(c, 0) for c in REMOVAL_CLASSES),
+                )
+                for i, x in enumerate(vals):
                     r[i] += x
         elif kind == "actor":
             payload["slot"] = slot
@@ -2239,6 +2265,8 @@ class Aggregator:
             sampling=self.sampling, eval_decisions=self.eval_decisions,
             eval_fraction=self.eval_decisions / max(1, t["decisions"]),
             **merge_action_stats([r["actions"] for r in reps]),
+            **({"health": merge_health_stats([r["health"] for r in reps if "health" in r])}
+               if any("health" in r for r in reps) else {}),
             **({"taste": self.taste.summary()} if self.taste is not None else {}),
             **({"plans": merge_plan_reports(reps, self.plans_totals)} if self.cfg.ppo.plans.on else {}),
             **({"random_ban": merge_random_ban_reports(reps, self.random_ban_totals)} if self.cfg.random_ban.on else {}),
@@ -2254,11 +2282,12 @@ class Aggregator:
         )
 
     def removal_summary(self) -> dict[str, Any]:
-        """Per lineup, finished episodes since this supervisor started: rule steps and removed cards by class."""
+        """Per lineup, finished episodes since this supervisor started: removal steps, cancels, and removed cards by class."""
         assert self.removal is not None
         return {k: {"episodes": r[0], "rule_steps": r[1], "rule_steps_per_episode": round(r[1] / r[0], 3),
-                    "removed": dict(zip(REMOVAL_CLASSES, r[2:])),
-                    "removed_per_episode": round(sum(r[2:]) / r[0], 3)}
+                    "cancel": r[2], "cancel_rate": round(r[2] / r[1], 4) if r[1] > 0 else 0.0,
+                    "removed": dict(zip(REMOVAL_CLASSES, r[3:])),
+                    "removed_per_episode": round(sum(r[3:]) / r[0], 3)}
                 for k, r in sorted(self.removal.items())}
 
     def write_state(self) -> None:
@@ -2268,10 +2297,31 @@ class Aggregator:
                  **({"constructed": self.constructed} if self.cfg.constructed.enabled else {}),
                  **({"plans": self.plans_totals} if self.cfg.ppo.plans.on else {}),
                  **({"random_ban": self.random_ban_totals} if self.cfg.random_ban.on else {}),
-                 **({"hard_case": self.hard_case.state_dict()} if self.hard_case is not None else {})}
+                 **({"hard_case": self.hard_case.state_dict()} if self.hard_case is not None else {}),
+                 **({"ascension_curriculum": {"cur": self.asc_cur, "last_upd": self.asc_last_upd}}
+                    if self.cfg.ascension_curriculum.enabled else {})}
         tmp = self.cfg.run_dir / "train_state.json.tmp"
         tmp.write_text(json.dumps(state), encoding="utf-8")
         os.replace(tmp, self.cfg.run_dir / "train_state.json")
+
+    def maybe_upgrade_ascension(self, sampling: SamplingWeights) -> int | None:
+        ac = self.cfg.ascension_curriculum
+        if not ac.enabled or self.asc_cur >= ac.target:
+            return None
+        upd = int(self.totals.get("updates", 0))
+        if upd - self.asc_last_upd < ac.min_updates or len(self.asc_window) < ac.window_episodes:
+            return None
+        wr = sum(self.asc_window) / len(self.asc_window)
+        if wr < ac.win_rate_threshold:
+            return None
+        prev_asc = self.asc_cur
+        self.asc_cur += 1
+        self.asc_last_upd = upd
+        self.asc_window.clear()
+        sampling.set_ascension(self.asc_cur, reason=f"curriculum_wr={wr:.3f}_u={upd}")
+        self.metrics.emit("event", what="ascension_upgrade", from_asc=prev_asc, to_asc=self.asc_cur,
+                          updates=upd, win_rate=round(wr, 4), window=ac.window_episodes)
+        return self.asc_cur
 
 
 def rules_train_fields(reps: list[dict[str, Any]]) -> dict[str, Any]:
@@ -2475,6 +2525,8 @@ class Supervisor:
 
     def _poll_sampling(self) -> None:
         if self.sampling.poll():
+            self.agg.sampling = self.sampling.active
+        if self.agg.maybe_upgrade_ascension(self.sampling) is not None:
             self.agg.sampling = self.sampling.active
         if self.cfg.dashboard_interval_s > 0 and time.monotonic() - self._t_dash >= self.cfg.dashboard_interval_s:
             self._dashboard()
@@ -2732,6 +2784,20 @@ class SamplingWeights:
         tmp.write_text(json.dumps(self.active, indent=1), encoding="utf-8")
         os.replace(tmp, self.active_path)
         self.metrics.emit("event", what="sampling", applied=True, **self.active)
+
+    def set_ascension(self, asc: int, reason: str = "curriculum") -> None:
+        """Update sampling.json and publish [[asc, 1.0]] atomically to actors."""
+        data = {
+            "comment": f"auto-updated by ascension_curriculum ({reason})",
+            "lineups": self.active.get("lineups", [list(x) for x in self.cfg.episodes.lineups]),
+            "ascensions": [[int(asc), 1.0]],
+        }
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
+        os.replace(tmp, self.path)
+        self._mtime = self.path.stat().st_mtime
+        dist = validate_distribution(data, self.vocab, self.cfg.episodes)
+        self._publish(dist, source=reason)
 
 
 # =========================================================================== CLI

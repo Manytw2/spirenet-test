@@ -78,7 +78,7 @@ from .unreleased import (
 from .taste import Taste
 from .temperature import combat_steps, step_temperatures
 from .cycle import CycleBan
-from .removal import CLASSES as REMOVAL_CLASSES, load_rule
+from .removal import CLASSES as REMOVAL_CLASSES, RemovalClassifier, load_rule
 from .rules import free_legal, mask_legal
 from .gym import (
     FLAG_GAME,
@@ -123,6 +123,7 @@ from .history import PublicHistory
 from .critic import crit_width, empty_crit, side_batch, truncated
 from .learner import FileWeightSource, WeightSource
 from .metrics import LONG_EPISODE_DECISIONS, ActionStats, EpisodeRecord, StageClock, canonical_lineup, percentiles
+from .health import HealthStats
 from .model import GraphRunner, PinnedState, SpireNet, import_weights, packed_layout, packed_views
 from .pipes import PipeMux, PosixPipeMux
 from .proto import Frame, ProtocolError, ResetCmd, parse_frame
@@ -1505,6 +1506,7 @@ class Actor:
         assert tokenizer.config.cycle_ban or not tokenizer.config.commit_select, "commit_select uses the cycle-ban mask"
         removal = load_rule(self.vocab, tokenizer.config.removal_ratings) if tokenizer.config.removal_rule else None
         self.removal_rule = removal is not None
+        self.removal_classifier = RemovalClassifier(self.vocab, self._catalog)
         # spire.rules: "teach" / "free" count the removal prompts and the choices there (report "rules", the episode
         # record's ``rules``); in "free" the policy chooses the removal prompt's row itself
         self.rules_mode = tokenizer.config.rules_mode
@@ -1514,7 +1516,8 @@ class Actor:
         self._potion_explore_uses = 0
         self.envs = [_Env(i, config.env_id_base + i, h,
                          PublicHistory(tokenizer.width) if tokenizer.config.public_history else None,
-                         CycleBan(self.vocab, commit_select=tokenizer.config.commit_select, removal=removal,
+                         CycleBan(self.vocab, commit_select=tokenizer.config.commit_select,
+                                  commit_removal=tokenizer.config.commit_removal, removal=removal,
                                   mode=self.rules_mode,
                                   mask_dominated_potion_discard=tokenizer.config.mask_dominated_potion_discard,
                                   mask_reward_relic_before_card=tokenizer.config.mask_reward_relic_before_card)
@@ -1528,6 +1531,7 @@ class Actor:
         self.clock = StageClock(STAGES)
         self.counters = ActorCounters()
         self.actions = ActionStats()
+        self.health = HealthStats(self.vocab)
         self._lat_actor: list[int] = []  # ns from frame arrival to STEP sent
         self._lat_host: list[int] = []  # ns from STEP sent to reply processed
         self._lat_gpu: list[int] = []  # ns per policy batch
@@ -2318,10 +2322,25 @@ class Actor:
                             env.removal[env.cycle.rule_class] += 1
                     if self.rules_mode != "mask":
                         self._rules_step(env, a_list[k] == env.cycle.rule_row, int(verbs[k]))
+                else:
+                    is_rem, rem_lbl = self.removal_classifier.classify(f, a_list[k])
+                    if is_rem:
+                        env.removal["steps"] += 1
+                        if rem_lbl is not None:
+                            env.removal[rem_lbl] += 1
                 env.cycle.record(f, a_list[k])
+            else:
+                is_rem, rem_lbl = self.removal_classifier.classify(f, a_list[k])
+                if is_rem:
+                    env.removal["steps"] += 1
+                    if rem_lbl is not None:
+                        env.removal[rem_lbl] += 1
             env.decisions += 1
             env.action_verbs[int(verbs[k])] += 1
             env.decision_kinds[fa.kind] += 1
+            if env.job is not None and env.kid is None and not env.scout:
+                _ent_k = float((ent if sel is None else ent[sel])[k]) if ent is not None else None
+                self.health.record_step(canonical_lineup(env.job.lineup), f, a_list[k], int(fa.kind), int(verbs[k]), _ent_k)
             if env.version_first < 0:
                 env.version_first = version
                 if env.kid is None and (env.hc_slot is None or env.act1 < 0):  # a fork child keeps the first act of its game
@@ -2685,6 +2704,8 @@ class Actor:
              "fork_floor": env.hc_slot.fork_floor if env.hc_slot is not None else -1}
             if self._hc is not None and env.kid is None and not env.scout else {}
         )
+        if result == "loss" and env.kid is None and not env.scout:
+            self.health.record_death(canonical_lineup(job.lineup), last)
         return rec_cls(
             lineup=job.lineup, ascension=job.ascension, result=result,
             floor=fa.total_floor if fa is not None else 0,
@@ -2703,8 +2724,8 @@ class Actor:
             if env.decisions > LONG_EPISODE_DECISIONS else {},
             decision_kinds={Kind(k).name: n for k, n in env.decision_kinds.items()}
             if env.decisions > LONG_EPISODE_DECISIONS else {},
-            removal={"steps": env.removal["steps"], **{c: env.removal[c] for c in REMOVAL_CLASSES}}
-            if self.removal_rule else {},
+            removal={"steps": env.removal["steps"], "cancel": env.removal["cancel"],
+                     **{c: env.removal[c] for c in REMOVAL_CLASSES}},
             rules={k: env.rules[k] for k in RULES_KEYS} if self.rules_mode != "mask" else {},
             gym=env.kid.fight.key if env.kid is not None else "", scout=env.scout, practice=practice or {},
             **plan_kw, **hc_kw,
@@ -4092,7 +4113,7 @@ class Actor:
         bs, self._batch_sizes = self._batch_sizes, []
         rep = {
             "seconds": dt, "decisions": cnt_d["decisions"], "stage_ns": stage, "counters": cnt_d,
-            "host": host_d, "rollout": roll_d, "actions": self.actions.take(),
+            "host": host_d, "rollout": roll_d, "actions": self.actions.take(), "health": self.health.take(),
             "actor_latency_ms": [None if x is None else x / 1e6 for x in percentiles(la, (50, 99))],
             "host_latency_ms": [None if x is None else x / 1e6 for x in percentiles(lh, (50, 99))],
             "infer_ms": [None if x is None else x / 1e6 for x in percentiles(lg, (50, 99))],

@@ -770,6 +770,8 @@ class TokenizerConfig:
     removal_rule: bool = False
     """Out-of-combat DECK_REMOVAL prompts keep one legal row, the removal rule's (spire.removal; needs ``cycle_ban``:
     same mask slots, and ``removal_ratings``)."""
+    commit_removal: bool = False
+    """Out-of-combat DECK_REMOVAL prompts mask CANCEL rows (0-cost UI self-loop) whenever another legal action exists."""
     removal_ratings: str = ""
     """The rule's table (removal-ratings.json, copied into the run directory); set iff ``removal_rule``."""
     map_tokens: str = "frame"

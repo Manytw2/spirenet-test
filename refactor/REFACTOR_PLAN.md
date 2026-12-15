@@ -6,7 +6,7 @@
 > > [!IMPORTANT]
 > > **当前最新正式基线（Active Baseline = `EXP-03` B 组算法基线 + `EXP-04` D2 性能基线）**
 > > 后续**所有新实验**必须严格基于以下配置出发，**禁止退回最原始基线**：
-> > - **动作空间（`EXP-01`）**：`hosts.canonical_rest = true`、`tokenizer.commit_select = false`、`tokenizer.cycle_ban = true`
+> > - **动作空间（`EXP-01` / `EXP-06`）**：`hosts.canonical_rest = true`、`tokenizer.commit_select = false`、`tokenizer.commit_removal = true`、`tokenizer.cycle_ban = true`
 > > - **时间尺度（`EXP-02` / `EXP-03`）**：`ppo.gae.macro_micro = true`、`ppo.gae.stitch_segments = false`（已正式淘汰 `stitch_segments=true`）
 > > - **Win 4060 性能配置（`EXP-04` D2）**：`2 actors × 12 envs = 24 envs`（正好为 6 角色整数倍）、`iteration_samples = 2048`、`blocking_sync = false`、`cuda_graphs = true`（`~1,015 DPS`）
 > > - **多角色混训开关（`EXP-05` 新增，单训默认关、混训全开）**：`episodes.partition_envs`、`ppo.adv_norm_by_lineup`、`ppo.balance_lineup_loss`
@@ -20,7 +20,7 @@
 1. **单变量原则**：每次实验只验证 **1 个明确假设**，不把多个改动打包在一起。
 2. **强制继承最新基线**：所有新实验配置必须从顶部 **Active Baseline** 派生，并在实验日志开头明确写出所基于的基线版本。
 3. **编号与归档规范**：每个实验组按 `EXP-XX` 顺序编号，对应 1 份 `EXP-XX_<topic>.md` 日志与 `expXX_*.json` 配置文件，结束后立即更新下方「实验组记录表」。
-4. **体检仪表盘防副作用**：每次跑完不仅看目标指标（`AvgFl`/`TailFl`/`EV`），必须同时记录副作用监控指标（`CycBan%`、`Ent`、`RestH`、`CSelH`、吞吐 `DPS`）；多角色混训还必须核对**各角色步数占比**。
+4. **体检仪表盘防副作用**：每次跑完不仅看目标指标（`AvgFl`/`TailFl`/`EV`），必须同时记录副作用监控指标（`CycBan%`、`Ent`、`RestH`、`CSelH`、吞吐 `DPS`）并运行 `eval_run.py --health` 检查防坍缩雷达（详见 [HEALTH_OBSERVABILITY.md](./HEALTH_OBSERVABILITY.md)）；多角色混训还必须核对**各角色步数占比**与**分角色坍缩告警**。
 5. **可回滚结论**：每个实验结束后必须给出明确结论——`保留并升格为新基线`、`回滚/淘汰` 或 `需上 CUDA 长跑复验`。
 6. **远程 Win 后台启动与跨 SSH 二次验活（`EXP-03` 踩坑教训）**：禁止在 Windows OpenSSH 会话内直接用 `Start-Process` 挂后台长跑（SSH 断开时 OpenSSH 会连带杀掉子进程树，曾导致 `EXP-03` 首次过夜空跑）。远程启动 Win 长跑**必须**通过 Windows 计划任务（`schtasks`）彻底脱离 SSH 会话，且启动后**必须另开一条独立 SSH 连接等待 10~15 秒复查**，亲眼确认 `python`/`dotnet` 进程存活且 `metrics.jsonl` / `train_state.json` 已落盘，才算启动成功。
 
@@ -50,6 +50,9 @@
 ### Phase 3：主线 C — 放开人为拐杖后的自主学习（治“表征与探索上限”）
 - **目标问题**：静态删牌表（`removal-ratings.json`）与重度手工规则替代了网络的自主判断。
 - **核心假设**：在 Phase 1 & Phase 2 改善学习信号后，即使完全不给静态删牌表，网络也能通过合理的探索机制自主学会区分“废牌/诅咒 vs 核心牌”。
+- **阶段结论（`EXP-06`）**：
+  - 确认当前基线已默认关闭 `removal_rule`，新增不依赖评分表的纯体检分类器 `RemovalClassifier`（默认记录 `Rem/Ep`、`RemCan%`、`Junk%` 至 `metrics.jsonl` 与 `eval_run.py`）；
+  - 通过 `tokenizer.commit_removal = true` 消除战斗外 `DECK_REMOVAL`（商店/事件删牌）的 0 成本 `CANCEL` 自环，`RemCan%` 从 `8.97%` 精准归 `0.00%`，纳入新基线。
 
 ### Phase 4：主线 D — 全角色统一表征与跨职业泛化（治“一角一网的样本浪费与跨职业 OOD”）
 - **目标问题**：每个角色从头单训一个网络，导致 70%~80% 的通用知识（怪物 AI、格挡/斩杀、地图、商店、通用遗物）重复学习；且单角色网络在局内碰到跨职业卡牌/机制（如棱镜碎片、跨职业事件）时属于 OOD，无法有效应对。
@@ -70,4 +73,7 @@
 | **`EXP-02`** | 2026-12-15 | **Phase 2 时间尺度解耦**（Base=`EXP-01` C / A `macro_micro=true` / B `macro_micro+stitch`，60u） | `macro_micro=true` 显著提升 `EV`（`0.109→0.188`）并带动选牌收敛（`CSelH 0.907→0.761`、`MaxFl 22`），**保留为新基线**；`stitch=true` 将 `EV` 推至 `0.343`、`TailFl 10.05` 但 `RestH` 降至 `0.171`，**列入 19M 长跑复验** | [EXP-02_macro_micro_gae.md](./EXP-02_macro_micro_gae.md) |
 | **`EXP-03`** | 2026-12-15 | **4 层模型中长线复验**（Win 4060 / 3,000u：A 原版基线 / B `canonical_rest+macro_micro` / C B+`stitch`） | **B 组全面夺冠**：`AvgFl 16.52`（A 组 `6.12`）、`TailFl 18.97`（A 组崩盘至 `2.00`）、进二幕率 `19.45%`（12 倍）、进三幕率 `0.75%`（50 倍）、**打出 2 局通关**（A 组 0、C 组 1）、`EV 0.678`、`CycBan 0.00%`；**正式确立 B 组为新基线，淘汰 `stitch_segments=true`** | [EXP-03_win_4layer_3000u.md](./EXP-03_win_4layer_3000u.md) |
 | **`EXP-04`** | 2026-12-15 | **Win 4060 性能与吞吐压测**（Actor 并发 `1~4` × `blocking_sync` × `cuda_graphs`，20u 稳态） | **`D2`（`2a×12e, iter=2048, blocking_sync=false, cuda_graphs=true`）锁定本机最优**：解除 Learner 限流（`Thr 0.48→0.00`），稳态吞吐从 `374` 提至 **`1,014.9 DPS`（2.71x）**，显存 `5.38 GB / 8 GB`；20M 步约 `5.5~6.2h`，50M 步约 `13.7~15.5h` | [EXP-04_win_perf_tuning.md](./EXP-04_win_perf_tuning.md) |
-| **`EXP-05`** | 2026-12-15 | **Phase 4 六角色混训 vs 单训**（Mac 6 宿主冒烟：单训 `6×5u` vs 混训 `1×30u`，启用 `partition_envs + adv_norm_by_lineup + balance_lineup_loss`） | **冒烟 6:0 全胜**：6 角色步数占比稳锁 `16.2%~17.3%`，平均层数 `6.28 → 8.09`（`+1.82/+29%`），弱势冷启动角色受益最大（`REGENT +2.32`、`SILENT +2.25`）。**状态：冒烟通过，准备上 Win 4060 正式对照** | [exp05_multichar_smoke_30u.json](./exp05_multichar_smoke_30u.json) |
+| **`EXP-05`** | 2026-12-15 | **Phase 4 六角色混训 vs 单训**（Win 4060 / 4 层模型 / 等算力 `3.07M` 步：单训 `6×250u` vs 混训 `1×1500u`，启用 `partition_envs + adv_norm_by_lineup + balance_lineup_loss`） | **正式对照 6:0 全胜**：6 角色步数占比锁死 `16.5%~16.8%`，`AvgFl` `10.80→12.48`（`+1.67/+15.5%`），`TailFl` `12.36→14.37`（`+2.01`），**进二幕率均值翻 2.75 倍**（`DEFECT` `17.25%`/冲至 50 层、`SILENT` `4.75x`、`FOOL` `2.24x`），`EV 0.392`、`CycBan 0.00%`。**正式确立为 Phase 4 混训标准基线** | [EXP-05_win_multichar_vs_solo.md](./EXP-05_win_multichar_vs_solo.md) |
+| **`EXP-06`** | 2026-12-15 | **Phase 3 自主删牌体检 + 消除删牌取消自环**（Mac 60u：基线 vs `tokenizer.commit_removal=true`，无静态删牌表） | 新增无评分表依赖的 `RemovalClassifier` 体检指标；开启 `commit_removal=true` 后 **`RemCan%` 从 `8.97% → 0.00%`**，`CycBan% 0.56%→0.33%`，`AvgFl 9.04→9.90`，`TailFl 10.10→11.61`，`EV 0.304→0.534`。**保留并升格为新基线** | [exp06_canonical_removal_60u.json](./exp06_canonical_removal_60u.json) |
+| **`EXP-07`** | 2026-12-15 | **直训 A10 vs A0 摸底对照**（Win 4060 / 4 层模型 / 6 角色全混训 `1,500u` / `3.07M` 步；与 `EXP-05` 严格单变量对照，仅改 `ascensions=[[10, 1.0]]`） | **实锤直训 A10 冷启动极吃力**：`AvgFl 8.66`（A0 `12.48`）、`TailFl 9.12`（后半段近乎停滞）、进二幕率均值仅 `4.27%`（95.7% 死在 1 幕，0 接触 3 幕）、**Critic `EV` 仅 `0.011`**（A0 `0.392`）且熵已掉至 `0.64`。**正式否定直训 A10，确立 `A0 → ... → A10` 稳步阶梯推进路线** | [exp07_win_multichar_a10_1500u.json](./exp07_win_multichar_a10_1500u.json) |
+| **`EXP-08`** | 2026-12-15 | **6 角色全基线 `A0 → A10` 自动阶梯推进长跑**（Win 4060 / 4 层模型 / `10,000u` / `20.5M` 步；全套 `EXP-01~06` 基线含 `commit_removal=true` + `ascension_curriculum`：`wr>=10%, win=300, min_u=500`） | **运行中** — 验证自动阶梯推进与全套最新基线中长线连通性 | [exp08_win_multichar_a0_to_a10_10000u.json](./exp08_win_multichar_a0_to_a10_10000u.json) |

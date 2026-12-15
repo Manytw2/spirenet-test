@@ -488,12 +488,14 @@ class CycleBan:
     action would remain).
     """
 
-    def __init__(self, vocab: Vocab, *, commit_select: bool = False, removal: RemovalRule | None = None,
+    def __init__(self, vocab: Vocab, *, commit_select: bool = False, commit_removal: bool = False,
+                 removal: RemovalRule | None = None,
                  mode: str = "mask", mask_dominated_potion_discard: bool = False,
                  mask_reward_relic_before_card: bool = False) -> None:
         assert mode in RULES_MODES, mode
         self.vocab = vocab
         self.commit_select = commit_select
+        self.commit_removal = commit_removal
         self.removal = removal
         self.mode = mode
         self.mask_dominated_potion_discard = mask_dominated_potion_discard
@@ -641,6 +643,13 @@ class CycleBan:
         core: list[int] = []
         if self.commit_select:
             core.extend(self._cancel_rows(frame))
+        if self.commit_removal and g[G.KIND] == Kind.CARD_SELECT and g[G.KIND_SUB] == CardSelectSub.DECK_REMOVAL:
+            rem_cancels = [
+                i for i in range(sample.n_actions)
+                if int(frame.actions[i, ActionCol.VERB]) == int(Verb.CANCEL)
+            ]
+            if rem_cancels and len(rem_cancels) < sample.n_actions:
+                core.extend(a for a in rem_cancels if a not in core)
         core.extend(a for a in banned if a not in core)
         core = core[:CYCLE_BAN_SLOTS]
         all_banned = bool(core) and len(core) == sample.n_actions

@@ -14,7 +14,7 @@ import numpy as np
 
 from .host import Host, ResetCmd
 from .proto import Frame
-from .schema import Kind, OptionKind, Table, Verb
+from .schema import CardSelectSub, G, Kind, OptionKind, Table, Verb
 
 
 class CanonicalRestHost:
@@ -214,5 +214,83 @@ class RestNoCancelHost:
                 self._kept_indices = kept
             return frame
         self._in_smith_select = False
+        return frame
+
+
+class CanonicalRemovalHost:
+    """Wraps a Host to remove the 0-cost CANCEL self-loop from out-of-combat DECK_REMOVAL prompts."""
+
+    def __init__(self, inner: Host) -> None:
+        self._inner = inner
+        self._kept_indices: list[int] | None = None
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    @property
+    def stats(self):
+        return self._inner.stats
+
+    @property
+    def name(self) -> str:
+        return self._inner.name
+
+    def close(self) -> None:
+        self._kept_indices = None
+        self._inner.close()
+
+    def abandon(self) -> None:
+        self._kept_indices = None
+        self._inner.abandon()
+
+    def reset(self, *args, **kwargs) -> Frame:
+        self._kept_indices = None
+        return self._wrap(self._inner.reset(*args, **kwargs))
+
+    def reset_with(self, cmd: ResetCmd) -> Frame:
+        self._kept_indices = None
+        return self._wrap(self._inner.reset_with(cmd))
+
+    def step(self, action_index: int, *, step_id: int | None = None) -> Frame:
+        raw_idx = self._kept_indices[action_index] if self._kept_indices is not None else action_index
+        self._kept_indices = None
+        return self._wrap(self._inner.step(raw_idx, step_id=step_id))
+
+    def send_reset(self, *args, **kwargs):
+        self._kept_indices = None
+        return self._inner.send_reset(*args, **kwargs)
+
+    def send_step(self, action_index: int, *, step_id: int | None = None):
+        raw_idx = self._kept_indices[action_index] if self._kept_indices is not None else action_index
+        self._kept_indices = None
+        return self._inner.send_step(raw_idx, step_id=step_id)
+
+    def recv(self, *args, **kwargs) -> Frame:
+        return self._wrap(self._inner.recv(*args, **kwargs))
+
+    def receive(self, item: Any) -> Frame:
+        return self._wrap(self._inner.receive(item))
+
+    def deliver(self, item: Any) -> Frame:
+        return self._wrap(self._inner.deliver(item))
+
+    def _wrap(self, frame: Frame) -> Frame:
+        self._kept_indices = None
+        if frame.is_terminal:
+            return frame
+        g = frame.gvals
+        if (
+            int(g[G.KIND]) == int(Kind.CARD_SELECT)
+            and int(g[G.KIND_SUB]) == int(CardSelectSub.DECK_REMOVAL)
+            and not g[G.IN_COMBAT]
+        ):
+            kept = [i for i in range(frame.n_actions) if int(frame.actions[i][0]) != int(Verb.CANCEL)]
+            if kept and len(kept) < frame.n_actions:
+                frame.tables[Table.ACTIONS] = np.stack([frame.actions[i] for i in kept], axis=0)
+                frame.n_actions = len(kept)
+                rows = list(frame.rows)
+                rows[Table.ACTIONS] = len(kept)
+                frame.rows = tuple(rows)
+                self._kept_indices = kept
         return frame
 

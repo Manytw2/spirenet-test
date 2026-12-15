@@ -143,3 +143,60 @@ class RemovalRule:
 
 def load_rule(vocab: Vocab, path: str | Path) -> RemovalRule:
     return RemovalRule(vocab, json.loads(Path(path).read_text(encoding="utf-8")))
+
+
+class RemovalClassifier:
+    """Rating-free classifier for out-of-combat DECK_REMOVAL telemetry (curse / strike / defend / other / cancel)."""
+
+    def __init__(self, vocab: Vocab, catalog: Catalog | None = None) -> None:
+        n = vocab.size("card")
+        base = np.full(n, _OTHER, np.int64)
+        self.classes: dict[int, np.ndarray] = {}
+        self.default_classes = base
+        if catalog is not None and "card" in catalog.entries:
+            cards = catalog.entries["card"]
+            strike: dict[int, list[int]] = {}
+            defend: dict[int, list[int]] = {}
+            char_index = vocab["character"].index
+            for cid, levels in cards.items():
+                if cid >= n or not levels:
+                    continue
+                e = levels[0]
+                if e.get("type") == "Curse":
+                    base[cid] = _CURSE
+                elif e.get("is_basic_strike_or_defend"):
+                    ch = e.get("character", "")
+                    if ch in char_index:
+                        tags = e.get("tags", ())
+                        if "Strike" in tags:
+                            strike.setdefault(char_index[ch], []).append(cid)
+                        elif "Defend" in tags:
+                            defend.setdefault(char_index[ch], []).append(cid)
+            for ch_id in set(strike) | set(defend):
+                cls = base.copy()
+                for cid in strike.get(ch_id, ()):
+                    cls[cid] = _STRIKE
+                for cid in defend.get(ch_id, ()):
+                    cls[cid] = _DEFEND
+                self.classes[ch_id] = cls
+
+    def classify(self, frame: Frame, action_row: int) -> tuple[bool, str | None]:
+        """Return ``(is_removal_prompt, label)`` where label is ``'cancel'``, a class name, or ``None`` (confirm)."""
+        if not is_removal_prompt(frame):
+            return False, None
+        acts = frame.actions
+        verb = int(acts[action_row, ActionCol.VERB])
+        if verb == int(Verb.CANCEL):
+            return True, "cancel"
+        if verb == int(Verb.SELECT_CARD) and int(acts[action_row, ActionCol.SRC_TABLE]) == int(Table.CARDS):
+            g = frame.gvals
+            seats = frame.table(Table.SEATS)
+            seat = seats[seats[:, SeatCol.SEAT] == g[G.ACTING_SEAT]]
+            char = int(seat[0, SeatCol.CHARACTER_ID]) if len(seat) else -1
+            cls_arr = self.classes.get(char, self.default_classes)
+            card_row = int(acts[action_row, ActionCol.SRC_ROW])
+            cid = int(frame.table(Table.CARDS)[card_row, CardCol.CARD_ID])
+            if 0 <= cid < len(cls_arr):
+                return True, CLASSES[int(cls_arr[cid])]
+            return True, "other"
+        return True, None
