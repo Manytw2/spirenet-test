@@ -243,18 +243,28 @@ def test_agent57_lineup_balance_applies_once_after_beta():
     characters[:16, 0] = 1
     characters[16:, 0] = 2
     pol = np.ones(40, dtype=bool)
-    rb = SimpleNamespace(n_legal=np.full(40, 2), characters=characters, pref_advantages=intrinsic, a57_beta=beta)
+    in_combat = np.zeros(40, dtype=bool)
+    in_combat[8:16] = True
+    rb = SimpleNamespace(n_legal=np.full(40, 2), characters=characters, pref_advantages=intrinsic,
+                         a57_beta=beta, in_combat=in_combat)
     learner = SimpleNamespace(cfg=PPOConfig(adv_norm_by_lineup=True, balance_lineup_loss=True),
                               _policy_advantages=lambda rb, plan_bonus: external)
     adv, ratio = Learner._fused_advantages(learner, rb, 0.0)
     ext_norm = _normalize_advantages(external, pol, characters, adv_norm=True, by_lineup=True, balance_loss=False)
-    int_norm = _normalize_advantages(intrinsic, beta > 0, characters, adv_norm=True, by_lineup=True, balance_loss=False)
+    beta_mask = (beta > 0) & (~in_combat)
+    expected = ext_norm.copy()
+    p_centered = intrinsic[beta_mask] - intrinsic[beta_mask].mean()
+    expected[beta_mask] += beta[beta_mask] * p_centered
     weight = np.repeat([40 / 32, 40 / 48], [16, 24])
-    np.testing.assert_allclose(adv, (ext_norm + beta * int_norm) * weight, atol=1e-7)
-    assert ratio == pytest.approx(0.3 * np.sqrt(32 / 40))
+    np.testing.assert_allclose(adv, expected * weight, atol=1e-6)
+    # Scaling down intrinsic advantages must proportionally scale down ratio (no unit-var amplification)
+    rb.pref_advantages = intrinsic * 0.1
+    _, ratio_small = Learner._fused_advantages(learner, rb, 0.0)
+    assert ratio_small == pytest.approx(ratio * 0.1, rel=1e-5)
+    # Combat steps and beta==0 steps must remain unaffected by intrinsic advantages
     rb.pref_advantages = None
     ext_only, _ = Learner._fused_advantages(learner, rb, 0.0)
-    np.testing.assert_array_equal(adv[:8], ext_only[:8])
+    np.testing.assert_array_equal(adv[:16], ext_only[:16])
 
 
 @pytest.mark.parametrize("invalid", ["head", "fast", "prepare"])

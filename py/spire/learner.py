@@ -1193,16 +1193,20 @@ class Learner:
                     raise RuntimeError("Agent57 rollout has invalid RND feature, value or mask shape/dtype")
             if blk is None:
                 raise RuntimeError("Agent57 requires the fast path and SampleBlock rollouts")
-            valid = np.concatenate([s.rnd_valid for s in segments])
+            kinds = np.concatenate([s.kinds for s in segments])
+            valid = np.concatenate([s.rnd_valid for s in segments]) & (~np.isin(kinds, COMBAT_KINDS))
             obs = np.concatenate([s.rnd_obs for s in segments])
-            rnd_t = torch.as_tensor(obs[valid], device=self.device, dtype=torch.float32)
-            r_int_t, rnd_mse = self.rnd.intrinsic_rewards(rnd_t)
             int_rewards = np.zeros(len(valid), dtype=np.float32)
-            if not rnd_warmup:
-                int_rewards[valid] = r_int_t.cpu().numpy()
+            if valid.any():
+                rnd_t = torch.as_tensor(obs[valid], device=self.device, dtype=torch.float32)
+                r_int_t, rnd_mse = self.rnd.intrinsic_rewards(rnd_t)
+                if not rnd_warmup:
+                    int_rewards[valid] = r_int_t.cpu().numpy()
             int_gamma = cfg.agent57.gamma_int
         rb = build_batch(segments, cfg.gae, consume_version, values, boot, with_samples=blk is None,
                          rewards=rewards, int_rewards=int_rewards, int_gamma=int_gamma)
+        if self.rnd is not None and rb.rnd_valid is not None:
+            rb.rnd_valid = rb.rnd_valid & (~np.isin(rb.kinds, COMBAT_KINDS))
         if self.rnd is not None and rnd_warmup:
             rb.a57_beta.fill(0.0)
             rb.pref_active.fill(False)
@@ -1781,13 +1785,13 @@ class Learner:
         )
         ratio = 0.0
         if rb.pref_advantages is not None and rb.a57_beta is not None:
-            beta_mask = pol & (rb.a57_beta > 0.0)
+            beta_mask = pol & (rb.a57_beta > 0.0) & (~rb.in_combat)
             if beta_mask.any():
-                intrinsic = _normalize_advantages(
-                    rb.pref_advantages, beta_mask, rb.characters,
-                    adv_norm=True, by_lineup=cfg.adv_norm_by_lineup, balance_loss=False,
-                )
-                mixed = rb.a57_beta[beta_mask] * intrinsic[beta_mask]
+                # Do NOT unit-variance normalize intrinsic advantages (adv_norm=True),
+                # otherwise decaying RND residual noise gets amplified back to constant weight forever.
+                p_adv = rb.pref_advantages[beta_mask]
+                p_adv = p_adv - p_adv.mean()
+                mixed = rb.a57_beta[beta_mask] * p_adv
                 ratio = float(np.sqrt(np.sum(mixed.astype(np.float64) ** 2)
                                       / max(np.sum(adv[pol].astype(np.float64) ** 2), 1e-16)))
                 adv = adv.copy()
