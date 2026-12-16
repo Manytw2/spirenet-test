@@ -54,6 +54,8 @@ def test_blob_roundtrip_and_collate(segs: list[Segment], vocab: Vocab) -> None:
     for s in segs:
         b = decode_segment(pack_segment(s))
         assert_same(s, b)
+        np.testing.assert_array_equal(s.combat_hp_loss, b.combat_hp_loss)
+        np.testing.assert_array_equal(s.combat_hp_loss_room, b.combat_hp_loss_room)
     a, b = segs[0], decode_segment(pack_segment(segs[0]))
     ca, cb = tok.collate(a.samples), tok.collate(b.samples)
     assert all(np.array_equal(ca[k].numpy(), cb[k].numpy()) for k in ca)

@@ -301,10 +301,8 @@ SPECS: Mapping[Ent, EntitySpec] = {
               # public win history (errata-v1 section 5); 49..51 are TERMINAL-only protocol slots, never features
               _sym(G.COMBATS_WON), _lin(G.ELITES_WON, 0.2), _lin(G.BOSSES_WON, 0.25),
               _lin(G.LAST_WON_TOTAL_FLOOR, 1 / 50, True), _miss(G.LAST_WON_TOTAL_FLOOR),
-              _lin("faction"),
-              _lin("w_hp", 0.01), _lin("w_relic", 0.01), _lin("w_gold", 0.01),
-              _lin("w_deck", 0.01), _lin("w_potion", 0.01)),
-        derived=("kind_sub", "faction", "w_hp", "w_relic", "w_gold", "w_deck", "w_potion")),
+              _lin("a57_inv_gamma", 0.01), _lin("a57_beta", 0.01)),
+        derived=("kind_sub", "a57_inv_gamma", "a57_beta")),
     Ent.DECISION: EntitySpec(
         ids=(Id(G.KIND, "p:kind"), Id(G.COMBAT_SIDE, "enum:CombatSide"), Id(G.PLAYER_PHASE, "enum:PlayerTurnPhase"),
              Id(G.PROMPT_KEY, "prompt_key"), Id("prompt_source", "@"), Id(G.EVENT_ID, "event"),
@@ -1462,8 +1460,8 @@ class Tokenizer:
         self._cols = [L.slot_cols[e] for e in Ent]
         d = L.derived_slot
         self._d_kind_sub, self._d_prompt = d[Ent.GLOBAL]["kind_sub"], d[Ent.DECISION]["prompt_source"]
-        self.faction_slot = d[Ent.GLOBAL]["faction"]
-        self.pref_slots = tuple(d[Ent.GLOBAL][k] for k in ("w_hp", "w_relic", "w_gold", "w_deck", "w_potion"))
+        self.a57_gamma_slot = d[Ent.GLOBAL]["a57_inv_gamma"]
+        self.a57_beta_slot = d[Ent.GLOBAL]["a57_beta"]
         self._d_acts = d[Ent.SEAT]["acts"]
         self._d_card = (d[Ent.CARD]["static"], d[Ent.CARD]["pile"], d[Ent.CARD]["group"])
         self._d_cre = (d[Ent.CREATURE]["model"], d[Ent.CREATURE]["static"], d[Ent.CREATURE]["poison_lethal"])

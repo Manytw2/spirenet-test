@@ -1073,7 +1073,9 @@ class _Env:
     discard: bool = False  # waiting for the re-sent OBS after an ERROR, then RESET
     dead: bool = False
     ep_idx: int = 0
-    pref_id: int = 0
+    policy_id: int = 0
+    a57_gamma: float = 0.0
+    a57_beta: float = 0.0
     t_start: float = 0.0
     decisions: int = 0
     auto_steps: int = 0
@@ -1422,6 +1424,7 @@ class Actor:
                  hard_case: HardCaseConfig | None = None, hard_case_seed: int | Sequence[int] = 0,
                  hard_case_exclude: frozenset[str] | None = None,
                  random_ban: RandomBanConfig | None = None, random_ban_seed: int | Sequence[int] = 0,
+                 agent57: Any = None, agent57_seed: int = 0,
                  _hc_pool_factory: Callable[..., Any] | None = None) -> None:
         """``throttle``: back-pressure predicate (e.g. the learner's segment backlog is above its high-water
         mark); while it returns True no new inference batch is launched - in-flight batches finish, frames keep
@@ -1441,6 +1444,18 @@ class Actor:
         self._catalog = catalog
         self._pack_plan_cond = bool(pack_plan_cond_flag)
         self.advisor = Advisor(tokenizer.vocab, advice, catalog) if advice else None
+        self.a57_schedule: Any = None
+        self.a57_ucb: Any = None
+        if agent57 is not None and agent57.enabled:
+            from .agent57 import Agent57Schedule, SlidingWindowUCB
+            self.a57_schedule = Agent57Schedule(agent57)
+            self.a57_ucb = SlidingWindowUCB(
+                agent57.n_policies,
+                window=agent57.ucb_window,
+                beta=agent57.ucb_beta,
+                eps=agent57.ucb_eps,
+                seed=int(agent57_seed),
+            )
         if plans is not None and plans.on:
             assert config.mode == "train", "plan conditioning in Actor requires train mode"
             lib = plan_library if plan_library is not None else PlanLibrary.load(plans.file, tokenizer.vocab, catalog)
@@ -1859,6 +1874,9 @@ class Actor:
                 env.scout_combat_floor = -1
             if env.fight is not None:
                 self._fight_terminal(env, result)
+            if self.a57_ucb is not None and not env.scout and env.kid is None:
+                ext_ret = float(facts.total_floor) / 51.0 + (1.0 if result == "win" else 0.0)
+                self.a57_ucb.update(env.policy_id, ext_ret)
             self._end_episode(env, result, "")
             self._start_episode(env)
             return
@@ -1963,22 +1981,13 @@ class Actor:
                 if env.random_ban_vec is not None:
                     bc[i] = env.random_ban_vec
         samples = enc.samples()  # views share the encoded side record used by inference/storage
-        if self.store is not None and self.store.reward_cfg.dual_faction:
-            rcfg = self.store.reward_cfg
-            fslot = tok.faction_slot
+        if self.a57_schedule is not None:
+            gslot, bslot = tok.a57_gamma_slot, tok.a57_beta_slot
             for i, env in enumerate(ready):
-                f = rcfg.faction_of(env.env_id)
-                if f:
-                    samples[i].raw[0, fslot] = f
-        if self.store is not None and self.store.reward_cfg.resource_prefs:
-            rcfg = self.store.reward_cfg
-            pslots = tok.pref_slots
-            for i, env in enumerate(ready):
-                if env.pref_id:
-                    w = rcfg.pref_weights(env.pref_id)
+                if env.a57_gamma > 0.0:
                     raw0 = samples[i].raw[0]
-                    for k in range(5):
-                        raw0[pslots[k]] = int(round(w[k] * 100.0))
+                    raw0[gslot] = int(round((1.0 - env.a57_gamma) * 1000.0))
+                    raw0[bslot] = int(round(env.a57_beta * 100.0))
         if self.plans is not None and self._pack_plan_cond and kind == _PLAIN:
             for i, env in enumerate(ready):
                 if env.plan_id > 0:
@@ -2616,15 +2625,19 @@ class Actor:
                                                                 self.plans.pivot_floor_max + 1))
                         env.plan_pivot_target = self.plan_lib.sample_plan(rng, exclude=pid)
             if self.store is not None:
-                if self.store.reward_cfg.resource_prefs and not env.scout and env.kid is None:
-                    from .rewards import RESOURCE_PREFS
-                    env.pref_id = (env.ep_idx + env.env_id // 6) % len(RESOURCE_PREFS)
+                if self.a57_ucb is not None and self.a57_schedule is not None and not env.scout and env.kid is None:
+                    env.policy_id = self.a57_ucb.select()
+                    env.a57_gamma = self.a57_schedule.gamma(env.policy_id)
+                    env.a57_beta = self.a57_schedule.beta(env.policy_id)
                     env.ep_idx += 1
                 else:
-                    env.pref_id = 0
+                    env.policy_id = 0
+                    env.a57_gamma = 0.0
+                    env.a57_beta = 0.0
                 self.store.begin_episode(env.env_id, job.characters, job.ascension,
                                          -1 if job.seed is None else seed_to_wire(job.seed),
-                                         scout=env.scout, pref_id=env.pref_id)
+                                         scout=env.scout, policy_id=env.policy_id,
+                                         a57_gamma=env.a57_gamma, a57_beta=env.a57_beta)
             if self.taste is not None and not env.scout:
                 self.taste.begin(env.env_id, job.characters)
             if self.gym is not None and self.gym.explorer is not None and env.scout:

@@ -83,7 +83,9 @@ class EpisodeMeta:
     seed_id: int = -1  # the trainer's seed / panel id of the run (never observed by the policy)
     fork_group: int = 0  # p12: non-zero positive group id shared by sibling practice children (0 = off / plain)
     fork_start: int = 0  # p12: episode step index of the fork decision (door step) for fork_group != 0
-    pref_id: int = 0  # EXP-11: 5-resource MORL preference prototype index (0 = neutral)
+    policy_id: int = 0  # Agent57 (gamma, beta) policy index (0 = pure exploitation)
+    a57_gamma: float = 0.0  # per-episode discount factor (> 0 overrides GAEConfig.gamma)
+    a57_beta: float = 0.0  # per-episode intrinsic curiosity weight
 
     def __post_init__(self) -> None:
         assert 1 <= len(self.characters) <= 4
@@ -142,10 +144,12 @@ class Segment:
     rewards_c: F32 | None = None
     # p12: floor + elite + boss portion of rewards per step (filled at release iff shaping fade is active; else None)
     rewards_prog: F32 | None = None
-    # PopArt dual-stream MORL: separate preference value/reward stream
+    # Agent57 PopArt dual-stream: intrinsic value head V_int(s) + RND state summary
     pref_values: F32 | None = None
     pref_bootstrap: float = 0.0
-    pref_rewards: F32 | None = None
+    rnd_obs: F32 | None = None
+    combat_hp_loss: F32 | None = None
+    combat_hp_loss_room: NDArray[np.int32] | None = None
 
     def __len__(self) -> int:
         return len(self.actions)
@@ -169,8 +173,9 @@ class Segment:
     def _fill(self, t: EpisodeTargets, *, record_prog: bool = False) -> None:
         sl = slice(self.start, self.start + len(self))
         self.rewards = t.rewards[sl].copy()
-        if t.pref_rewards is not None:
-            self.pref_rewards = t.pref_rewards[sl].copy()
+        if t.combat_hp_loss is not None and t.combat_hp_loss_room is not None:
+            self.combat_hp_loss = t.combat_hp_loss[sl].copy()
+            self.combat_hp_loss_room = t.combat_hp_loss_room[sl].copy()
         self.combat_id = t.combat_id[sl].copy()
         self.hp_post = np.nan_to_num(t.hp_post[sl], nan=0.0)
         self.hp_mask = t.hp_mask[sl].copy()
@@ -481,11 +486,12 @@ class RolloutStore:
         return env_id in self._tracks
 
     def begin_episode(self, env_id: int, characters: Sequence[int], ascension: int = 0,
-                      seed_id: int = -1, *, scout: bool = False, pref_id: int = 0) -> EpisodeMeta:
+                      seed_id: int = -1, *, scout: bool = False, policy_id: int = 0,
+                      a57_gamma: float = 0.0, a57_beta: float = 0.0) -> EpisodeMeta:
         if env_id in self._tracks:
             raise RuntimeError(f"env {env_id}: begin_episode while an episode is open")
         meta = EpisodeMeta(env_id, self._next_uid, tuple(int(c) for c in characters), int(ascension), int(seed_id),
-                           pref_id=int(pref_id))
+                           policy_id=int(policy_id), a57_gamma=float(a57_gamma), a57_beta=float(a57_beta))
         self._next_uid += 1
         stats = self.scout_stats if scout else self.stats
         self._tracks[env_id] = _Track(meta, stats, scout=scout)
@@ -685,8 +691,7 @@ class RolloutStore:
         if tr.n_steps == tr.base:
             self._drop(env_id, "aborted")
             return Outcome.ABORTED
-        rcfg = self.reward_cfg.for_faction(self.reward_cfg.faction_of(env_id))
-        targets = episode_targets([*tr.facts, terminal], self.rooms, rcfg, pref_id=tr.meta.pref_id)
+        targets = episode_targets([*tr.facts, terminal], self.rooms, self.reward_cfg)
         if tr.scout:  # nothing to release: counted in scout_stats
             del self._tracks[env_id]
             if targets.outcome.dropped:
@@ -747,8 +752,7 @@ class RolloutStore:
             self._drop(env_id, "overflow")
             return
         if tr.n_steps > tr.base:
-            rcfg = self.reward_cfg.for_faction(self.reward_cfg.faction_of(env_id))
-            targets = episode_targets([*tr.facts, next_facts], self.rooms, rcfg, pref_id=tr.meta.pref_id)
+            targets = episode_targets([*tr.facts, next_facts], self.rooms, self.reward_cfg)
             tr.pending.append(tr.open.seal(tr.meta, SegmentEnd.TRUNCATED, next_value,
                                            next_sample if self.cfg.keep_bootstrap_sample else None, self.advice, self.judged, self.taste, self.beh_temp,
                                            critic=self.critic, boot_c=next_values_c,
@@ -790,8 +794,12 @@ class RolloutStore:
 
     def _release(self, tr: _Track, targets: EpisodeTargets, n_segments: int) -> None:
         assert not tr.scout, "a scout's segments are never shipped"
+        from .agent57 import extract_rnd_obs
+        char0 = tr.meta.characters[0] if tr.meta.characters else 0
         for seg in tr.pending[:n_segments]:
             seg._fill(targets, record_prog=self.record_prog)
+            if seg.pref_values is not None:
+                seg.rnd_obs = extract_rnd_obs(tr.facts[seg.start:seg.start + len(seg)], char0)
             if tr.fight_only:  # spec 2.3 (b): the run's outcome is known to a fight-only child only when it dies
                 seg.win = np.zeros(len(seg), np.float32)
                 seg.win_mask = np.zeros(len(seg), bool)
@@ -804,8 +812,7 @@ class RolloutStore:
 
     def _force_release(self, tr: _Track) -> None:
         # Every sealed segment has its next step recorded, so its rewards are known.
-        rcfg = self.reward_cfg.for_faction(self.reward_cfg.faction_of(tr.meta.env_id))
-        self._release(tr, episode_targets(tr.facts, self.rooms, rcfg, pref_id=tr.meta.pref_id), len(tr.pending))
+        self._release(tr, episode_targets(tr.facts, self.rooms, self.reward_cfg), len(tr.pending))
         tr.stats.forced_releases += 1
 
 
@@ -865,29 +872,31 @@ def seat_trace_decay(lam: float, n_seats: int) -> float:
 
 
 def gae(segments: Sequence[Segment], cfg: GAEConfig, values: Floats | None = None,
-        bootstrap: Floats | None = None, rewards: Floats | None = None) -> tuple[F32, F32]:
+        bootstrap: Floats | None = None, rewards: Floats | None = None,
+        gammas: Floats | None = None) -> tuple[F32, F32]:
     """Advantages and value targets for ``segments``, flattened in segment order.
 
     ``values`` / ``bootstrap`` optionally replace the stored behaviour values (flat, one per
     step) and per-segment bootstrap values, e.g. recomputed with the learner's weights; ``rewards`` the stored
     rewards. With a trailing component axis - ``values`` (steps, C), ``bootstrap`` (segments, C), ``rewards``
     (steps, C), all three given - every column is one estimate of its own (:func:`gae_columns`) and the results
-    are (steps, C).
+    are (steps, C). ``gammas`` optionally supplies a per-segment discount factor (Agent57 multi-horizon).
     """
     if values is not None and np.ndim(values) == 2:
         adv, v = gae_columns(segments, cfg, values, bootstrap, rewards)  # type: ignore[arg-type]
         return adv.astype(np.float32), (adv + v).astype(np.float32)
-    adv, v = _gae64(segments, cfg, values, bootstrap, rewards)
+    adv, v = _gae64(segments, cfg, values, bootstrap, rewards, gammas)
     return adv.astype(np.float32), (adv + v).astype(np.float32)
 
 
 def _gae64(segments: Sequence[Segment], cfg: GAEConfig, values: Floats | None, bootstrap: Floats | None,
-           rewards: Floats | None) -> tuple[F64, F64]:
+           rewards: Floats | None, gammas: Floats | None = None) -> tuple[F64, F64]:
     """Flat float64 advantages and the float64 values they are relative to (one column)."""
     if cfg.stitch_segments:
         return _gae_stitched(segments, cfg, values, bootstrap, rewards)
     p = _pad(segments, values, bootstrap, rewards)
-    adv = _gae_macro_micro(p, cfg) if cfg.macro_micro else _gae_standard(p, cfg.gamma, cfg.lam)
+    g_arr = np.asarray(gammas, dtype=np.float64) if gammas is not None else None
+    adv = _gae_macro_micro(p, cfg, g_arr) if cfg.macro_micro else _gae_standard(p, g_arr if g_arr is not None else cfg.gamma, cfg.lam)
     return adv[p.valid], p.v[p.valid]
 
 
@@ -990,8 +999,9 @@ def _next_values(p: _Padded) -> F64:
     return nv * p.valid
 
 
-def _gae_standard(p: _Padded, gamma: float, lam: float) -> F64:
-    delta = (p.r + gamma * _next_values(p) - p.v) * p.valid
+def _gae_standard(p: _Padded, gamma: float | F64, lam: float) -> F64:
+    g2 = gamma[:, None] if isinstance(gamma, np.ndarray) else gamma
+    delta = (p.r + g2 * _next_values(p) - p.v) * p.valid
     cont = np.zeros_like(p.valid)
     cont[:, :-1] = p.valid[:, 1:]
     adv = np.zeros_like(delta)
@@ -1003,13 +1013,14 @@ def _gae_standard(p: _Padded, gamma: float, lam: float) -> F64:
     return adv
 
 
-def _gae_macro_micro(p: _Padded, cfg: GAEConfig) -> F64:
-    g = cfg.gamma
+def _gae_macro_micro(p: _Padded, cfg: GAEConfig, gammas: F64 | None = None) -> F64:
+    g: float | F64 = gammas if gammas is not None else cfg.gamma
+    g2 = g[:, None] if isinstance(g, np.ndarray) else g
     valid, cid = p.valid, p.cid
     micro = valid & (cid >= 0)
     macro = valid & (cid < 0)
     # micro streams: per-decision GAE whose trace stops when the next decision leaves the combat
-    delta = (p.r + g * _next_values(p) - p.v) * valid
+    delta = (p.r + g2 * _next_values(p) - p.v) * valid
     cont = np.zeros_like(valid)
     cont[:, :-1] = micro[:, :-1] & micro[:, 1:] & (cid[:, 1:] == cid[:, :-1])
     n, tmax = delta.shape
@@ -1088,12 +1099,16 @@ class RolloutBatch:
     combat_id: NDArray[np.int32] = field(default_factory=lambda: np.zeros(0, np.int32))
     fork_group: NDArray[np.int64] = field(default_factory=lambda: np.zeros(0, np.int64))
     fork_step: NDArray[np.int64] = field(default_factory=lambda: np.zeros(0, np.int64))
-    # PopArt dual-stream MORL
+    # Agent57 PopArt dual-stream (V_int + RND intrinsic rewards + per-step beta)
     pref_values: F32 | None = None
     pref_rewards: F32 | None = None
+    combat_hp_loss: F32 | None = None
+    combat_hp_loss_room: NDArray[np.int32] | None = None
     pref_advantages: F32 | None = None
     pref_returns: F32 | None = None
     pref_active: NDArray[np.bool_] | None = None
+    a57_beta: F32 | None = None
+    rnd_obs: F32 | None = None
 
     def __len__(self) -> int:
         return len(self.actions)
@@ -1118,7 +1133,8 @@ def _cat(segments: Sequence[Segment], name: str) -> NDArray[Any]:
 
 def build_batch(segments: Sequence[Segment], gae_cfg: GAEConfig, current_version: int,
                 values: Floats | None = None, bootstrap: Floats | None = None, *,
-                with_samples: bool = True, rewards: Floats | None = None) -> RolloutBatch:
+                with_samples: bool = True, rewards: Floats | None = None,
+                int_rewards: Floats | None = None, int_gamma: float | None = None) -> RolloutBatch:
     """Flatten ``segments`` and compute GAE. ``with_samples=False`` leaves ``samples`` empty (the learner's
     fast path reads the segments' sample blocks directly)."""
     if not segments:
@@ -1126,6 +1142,12 @@ def build_batch(segments: Sequence[Segment], gae_cfg: GAEConfig, current_version
     critic = segments[0].values_c is not None
     assert all((s.values_c is not None) == critic for s in segments), "segments with and without the critic record"
     crit_cols: dict[str, Any] = {}
+    ext_gammas: F64 | None = None
+    if any(s.meta.a57_gamma > 0.0 for s in segments):
+        ext_gammas = np.fromiter(
+            (s.meta.a57_gamma if s.meta.a57_gamma > 0.0 else gae_cfg.gamma for s in segments),
+            np.float64, len(segments),
+        )
     if critic:  # one 4-column GAE (notes/critic/contract.md 4.2); column 0 is today's public stream bit for bit
         assert values is None and bootstrap is None and rewards is None, \
             "critic segments: no value recomputation or reward override (contract 3)"
@@ -1134,14 +1156,28 @@ def build_batch(segments: Sequence[Segment], gae_cfg: GAEConfig, current_version
         crit_cols = dict(values_c=_cat(segments, "values_c"), crit=_cat(segments, "crit"),
                          rewards_c=_cat(segments, "rewards_c"), adv_c=a4[:, 1:], ret_c=a4[:, 1:] + v4[:, 1:])
     else:
-        adv, ret = gae(segments, gae_cfg, values, bootstrap, rewards)
+        adv, ret = gae(segments, gae_cfg, values, bootstrap, rewards, gammas=ext_gammas)
+    combat_hp_cols = {}
+    if all(s.combat_hp_loss is not None for s in segments):
+        combat_hp_cols = dict(combat_hp_loss=_cat(segments, "combat_hp_loss"),
+                              combat_hp_loss_room=_cat(segments, "combat_hp_loss_room"))
     pref_cols: dict[str, Any] = {}
-    if segments[0].pref_values is not None and segments[0].pref_rewards is not None:
+    if segments[0].pref_values is not None and int_rewards is not None:
         p_vals = _cat(segments, "pref_values")
-        p_rews = _cat(segments, "pref_rewards")
+        p_rews = np.asarray(int_rewards, np.float32)
         p_boot = np.fromiter((s.pref_bootstrap for s in segments), np.float64, len(segments))
-        p_adv, p_ret = gae(segments, gae_cfg, p_vals, p_boot, p_rews)
+        int_cfg = GAEConfig(
+            gamma=float(int_gamma) if int_gamma is not None else gae_cfg.gamma,
+            lam=gae_cfg.lam,
+            macro_micro=gae_cfg.macro_micro,
+            lam_macro=gae_cfg.lam_macro,
+            lam_micro=gae_cfg.lam_micro,
+            stitch_segments=gae_cfg.stitch_segments,
+        )
+        p_adv, p_ret = gae(segments, int_cfg, p_vals, p_boot, p_rews)
         pref_cols = dict(pref_values=p_vals, pref_rewards=p_rews, pref_advantages=p_adv, pref_returns=p_ret)
+    if all(s.rnd_obs is not None for s in segments):
+        pref_cols["rnd_obs"] = _cat(segments, "rnd_obs")
     lens = np.fromiter((len(s) for s in segments), np.int64, len(segments))
 
     def per_seg(fn: Callable[[Segment], int], dtype: type) -> NDArray[Any]:
@@ -1201,7 +1237,9 @@ def build_batch(segments: Sequence[Segment], gae_cfg: GAEConfig, current_version
         combat_id=combat_id,
         fork_group=fork_group,
         fork_step=fork_step,
-        pref_active=per_seg(lambda s: s.meta.pref_id > 0, np.bool_) if pref_cols else None,
+        pref_active=np.ones(int(lens.sum()), np.bool_) if "pref_returns" in pref_cols else None,
+        a57_beta=per_seg(lambda s: s.meta.a57_beta, np.float32) if "pref_returns" in pref_cols else None,
+        **combat_hp_cols,
         **pref_cols,
         **crit_cols,
     )

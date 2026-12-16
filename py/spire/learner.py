@@ -48,6 +48,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
+from .agent57 import Agent57Config
 from .advice import advice_metrics, advice_offset, habit_metrics, habit_offset, parse_advice
 from . import critic as critic_mod
 from .critic import CriticPPOConfig
@@ -201,8 +202,9 @@ class PPOConfig:
     combat_temperature: float = 1.0
     # EXP-10: probability of masking the Top-1 legal action on non-combat macro steps (exact PPO behaviour accounting)
     macro_top1_mask_prob: float = 0.0
-    # PopArt dual-stream MORL: dimensionless weight on normalized preference advantage (A_total = A_main_norm + pref_adv_coef * A_pref_norm)
-    pref_adv_coef: float = 0.2
+    # Agent57-PPO: RND intrinsic curiosity + multi-(gamma, beta) policy family + UCB meta-controller
+    agent57: Agent57Config = field(default_factory=Agent57Config)
+    combat_hp_loss_adv_coef: float = 0.0
     # unbiased combat potion exploration in configured enum:RoomType rooms (0.0 = off, omitted from config dicts)
     potion_exploration: float = 0.0
     potion_exploration_rooms: tuple[str, ...] = DEFAULT_POTION_EXPLORATION_ROOMS
@@ -930,6 +932,13 @@ class Learner:
                 class_deck_mech_lr_mult=cfg.class_deck_mech_lr_mult,
             )
         self.opt = torch.optim.AdamW(groups, lr=cfg.lr, betas=cfg.betas, eps=cfg.adam_eps, fused=cuda)
+        self.rnd: Any = None
+        self.rnd_opt: Any = None
+        self._last_rnd_mse: float = 0.0
+        if cfg.agent57 is not None and cfg.agent57.enabled:
+            from .agent57 import RNDModule
+            self.rnd = RNDModule(hidden=cfg.agent57.rnd_hidden, out_dim=cfg.agent57.rnd_out).to(self.device)
+            self.rnd_opt = torch.optim.Adam(self.rnd.predictor.parameters(), lr=cfg.agent57.rnd_lr)
         for g in self.opt.param_groups:
             if not g.get("critic"):
                 g["lr"] = float(cfg.lr * g.get("lr_mult", 1.0))
@@ -1162,7 +1171,16 @@ class Learner:
                 prog_r = np.concatenate([s.rewards_prog for s in segments]).astype(np.float64)  # type: ignore[misc]
                 rewards = (raw_r - (1.0 - shaping_scale) * prog_r).astype(np.float32)
         blk = self._block(segments)
-        rb = build_batch(segments, cfg.gae, consume_version, values, boot, with_samples=blk is None, rewards=rewards)
+        int_rewards = None
+        int_gamma = None
+        if self.rnd is not None and all(s.rnd_obs is not None for s in segments):
+            rnd_np = np.concatenate([s.rnd_obs for s in segments])  # type: ignore[misc]
+            rnd_t = torch.as_tensor(rnd_np, device=self.device, dtype=torch.float32)
+            r_int_t, self._last_rnd_mse = self.rnd.intrinsic_rewards(rnd_t, update_stats=True)
+            int_rewards = r_int_t.cpu().numpy()
+            int_gamma = float(cfg.agent57.gamma_int)
+        rb = build_batch(segments, cfg.gae, consume_version, values, boot, with_samples=blk is None,
+                         rewards=rewards, int_rewards=int_rewards, int_gamma=int_gamma)
         rloo = apply_rloo(rb, cfg.gae, self.rloo_alpha) if self.rloo_alpha > 0.0 else None
         crit = self._critic_prepare(rb, segments) if cfg.critic is not None else None
         temps, _, tempered = self._temps(rb)
@@ -1246,6 +1264,7 @@ class Learner:
                     balance_loss=cfg.balance_lineup_loss,
                 )
                 pf = pf.copy()
+                self._add_combat_hp_advantage(adv, rb, pol_base)
                 pf[:, C_ADV] = adv
             if pol_keep is not None:
                 pol_eff = masks["pol"] & pol_keep
@@ -1275,6 +1294,12 @@ class Learner:
                     else None
                 )
                 orig_net.popart_update(ret_m, ret_p)
+            if self.rnd is not None and self.rnd_opt is not None and rb.rnd_obs is not None:
+                rnd_t = torch.as_tensor(rb.rnd_obs, device=self.device, dtype=torch.float32)
+                self.rnd_opt.zero_grad(set_to_none=True)
+                rnd_loss = self.rnd.loss(rnd_t, update_proportion=cfg.agent57.rnd_update_proportion)
+                rnd_loss.backward()
+                self.rnd_opt.step()
             t_prep = time.perf_counter()
             for epoch in range(cfg.epochs):
                 parts = np.array_split(rows[self.rng.permutation(n_kept)], n_mb)
@@ -1333,6 +1358,15 @@ class Learner:
         if crit_stats is not None:
             metrics["critic"] = self._critic_end(crit_stats, stats)
         metrics.update(self._batch_metrics(rb))
+        if rb.combat_hp_loss is not None and rb.combat_hp_loss_room is not None:
+            eligible = np.isfinite(rb.combat_hp_loss) & (rb.n_legal > 1)
+            metrics["combat_hp_loss_by_room"] = {}
+            for room in np.unique(rb.combat_hp_loss_room[eligible]):
+                mask = eligible & (rb.combat_hp_loss_room == room)
+                metrics["combat_hp_loss_by_room"][str(room)] = {
+                    "decisions": int(mask.sum()), "mean": float(rb.combat_hp_loss[mask].mean()),
+                }
+
         if conf is not None:
             kinds, counts = np.unique(rb.kinds, return_counts=True)
             metrics.update(conf_keep=self.confident_keep, conf_tau=self.confident_tau, conf_taken=int(conf.sum()),
@@ -1698,6 +1732,22 @@ class Learner:
             "potion_explore_share": frames / n if n > 0 else 0.0,
         }
 
+    def _add_combat_hp_advantage(self, adv: np.ndarray, rb: RolloutBatch, pol: np.ndarray) -> None:
+        cfg = self.cfg
+        if cfg.combat_hp_loss_adv_coef > 0.0 and rb.combat_hp_loss is not None and rb.combat_hp_loss_room is not None:
+            hp_pol = pol & np.isfinite(rb.combat_hp_loss)
+            for room in np.unique(rb.combat_hp_loss_room[hp_pol]):
+                mask = hp_pol & (rb.combat_hp_loss_room == room)
+                if mask.sum() < 2:
+                    continue
+                hp_adv = _normalize_advantages(
+                    -rb.combat_hp_loss[mask], np.ones(mask.sum(), dtype=bool), rb.characters[mask],
+                    adv_norm=True,
+                    by_lineup=cfg.adv_norm_by_lineup,
+                    balance_loss=False,
+                )
+                adv[mask] += cfg.combat_hp_loss_adv_coef * hp_adv
+
     def _columns(self, rb: RolloutBatch, reference: np.ndarray | None = None, *, plan_bonus: float = 0.0,
                  blk: SampleBlock | None = None) -> tuple[np.ndarray, np.ndarray, dict[str, np.ndarray]]:
         """Per-sample training columns (:data:`spire.trainstep.PF_COLS`, float32; action and kind, int64) and
@@ -1713,16 +1763,17 @@ class Learner:
             by_lineup=cfg.adv_norm_by_lineup,
             balance_loss=cfg.balance_lineup_loss,
         )
-        if rb.pref_advantages is not None and rb.pref_active is not None and cfg.pref_adv_coef > 0.0:
-            pref_pol = pol & rb.pref_active
-            if pref_pol.any():
+        if rb.pref_advantages is not None and rb.a57_beta is not None:
+            beta_mask = pol & (rb.a57_beta > 0.0)
+            if beta_mask.any():
                 adv_p = _normalize_advantages(
-                    rb.pref_advantages, pref_pol, rb.characters,
+                    rb.pref_advantages, beta_mask, rb.characters,
                     adv_norm=True,
                     by_lineup=cfg.adv_norm_by_lineup,
                     balance_loss=cfg.balance_lineup_loss,
                 )
-                adv = adv + np.where(rb.pref_active, cfg.pref_adv_coef * adv_p, 0.0).astype(np.float32)
+                adv = adv + (rb.a57_beta * adv_p).astype(np.float32)
+        self._add_combat_hp_advantage(adv, rb, pol)
         n = len(rb)
         pf = np.empty((n, NF if cfg.critic is None else NF_CRITIC), np.float32)
         col = PF_COLS.index
@@ -2164,6 +2215,7 @@ class Learner:
             by_lineup=cfg.adv_norm_by_lineup,
             balance_loss=cfg.balance_lineup_loss,
         )
+        self._add_combat_hp_advantage(adv, rb, pol)
         d = self.device
 
         def t(x: np.ndarray, dtype: torch.dtype = torch.float32) -> Tensor:

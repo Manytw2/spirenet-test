@@ -1,0 +1,125 @@
+"""Unit tests for Agent57-PPO components and integration with rollout/GAE/config."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from spire.agent57 import (
+    RND_OBS_DIM,
+    Agent57Config,
+    Agent57Schedule,
+    RNDModule,
+    SlidingWindowUCB,
+    extract_rnd_obs,
+)
+from spire.rewards import Facts
+from spire.rollout import EpisodeMeta, GAEConfig, Segment, SegmentEnd, build_batch, gae
+from spire.train import load_config
+
+
+def test_agent57_schedule_monotonic() -> None:
+    cfg = Agent57Config(enabled=True, n_policies=8, gamma_min=0.97, gamma_max=0.999, beta_max=0.3)
+    sched = Agent57Schedule(cfg)
+    assert len(sched) == 8
+    assert sched.beta(0) == 0.0
+    assert abs(sched.beta(7) - 0.3) < 1e-9
+    assert abs(sched.gamma(0) - 0.999) < 1e-9
+    assert abs(sched.gamma(7) - 0.97) < 1e-9
+    # Monotonic: gamma decreases, beta increases with policy_id
+    for j in range(7):
+        assert sched.gamma(j) > sched.gamma(j + 1)
+        assert sched.beta(j) <= sched.beta(j + 1)
+
+
+def test_rnd_module_learns_and_reduces_error() -> None:
+    torch.manual_seed(0)
+    rnd = RNDModule(in_dim=RND_OBS_DIM, hidden=32, out_dim=16)
+    opt = torch.optim.Adam(rnd.predictor.parameters(), lr=1e-2)
+    facts = [
+        Facts(msg_type=1, result=0, kind=1, total_floor=i, room_type=2, in_combat=(i % 2 == 0),
+              hp_frac=0.8, n_actions=4, overflow=False, gold=100.0 + i * 5, deck_count=12.0,
+              n_relics=2.0, n_potions=1.0)
+        for i in range(32)
+    ]
+    obs_np = extract_rnd_obs(facts, char_id=1)
+    assert obs_np.shape == (32, RND_OBS_DIM)
+    obs = torch.as_tensor(obs_np)
+    rew0, mse0 = rnd.intrinsic_rewards(obs, update_stats=True)
+    assert rew0.shape == (32,)
+    assert mse0 > 0.0
+    for _ in range(40):
+        opt.zero_grad()
+        loss = rnd.loss(obs, update_proportion=1.0)
+        loss.backward()
+        opt.step()
+    _, mse1 = rnd.intrinsic_rewards(obs, update_stats=False)
+    assert mse1 < mse0 * 0.2
+
+
+def test_sliding_window_ucb_prefers_best_policy() -> None:
+    ucb = SlidingWindowUCB(4, window=80, beta=0.5, eps=0.0, seed=42)
+    # Warmup visits all 4 policies
+    seen = {ucb.select() for _ in range(4)}
+    assert seen == {0, 1, 2, 3}
+    for _ in range(20):
+        ucb.update(0, 0.1)
+        ucb.update(1, 0.2)
+        ucb.update(2, 0.9)
+        ucb.update(3, 0.3)
+    picks = [ucb.select() for _ in range(10)]
+    assert all(p == 2 for p in picks)
+
+
+def test_per_segment_gamma_gae_and_build_batch() -> None:
+    def make_seg(gamma: float, beta: float, pid: int) -> Segment:
+        n = 6
+        return Segment(
+            meta=EpisodeMeta(env_id=pid, episode_uid=pid, characters=(1,), ascension=0,
+                             policy_id=pid, a57_gamma=gamma, a57_beta=beta),
+            start=0,
+            end=SegmentEnd.TERMINAL,
+            samples=[],
+            actions=np.zeros(n, np.int64),
+            logp=np.zeros(n, np.float32),
+            values=np.zeros(n, np.float32),
+            kinds=np.zeros(n, np.int8),
+            n_legal=np.full(n, 3, np.int16),
+            policy_version=np.zeros(n, np.int64),
+            bootstrap_value=0.0,
+            bootstrap_sample=None,
+            rewards=np.array([0.0, 0.0, 0.0, 0.0, 0.0, 1.0], np.float32),
+            combat_id=np.full(n, -1, np.int32),
+            hp_post=np.zeros(n, np.float32),
+            hp_mask=np.zeros(n, bool),
+            win=np.ones(n, np.float32),
+            win_mask=np.ones(n, bool),
+            floors_left=np.zeros(n, np.float32),
+            pref_values=np.zeros(n, np.float32),
+            pref_bootstrap=0.0,
+            rnd_obs=np.zeros((n, RND_OBS_DIM), np.float32),
+        )
+
+    s_long = make_seg(0.999, 0.0, 0)
+    s_short = make_seg(0.90, 0.3, 1)
+    cfg = GAEConfig(gamma=0.9998, lam=0.95, macro_micro=True, lam_macro=0.95, lam_micro=0.95)
+    int_rew = np.full(12, 0.5, np.float32)
+    rb = build_batch([s_long, s_short], cfg, current_version=1, with_samples=False,
+                     int_rewards=int_rew, int_gamma=0.99)
+    # Step 0 of long-horizon segment should discount the step-5 reward much less than short-horizon
+    assert rb.advantages[0] > rb.advantages[6]
+    assert rb.a57_beta is not None
+    assert float(rb.a57_beta[0]) == 0.0
+    assert abs(float(rb.a57_beta[6]) - 0.3) < 1e-6
+    assert rb.pref_advantages is not None and rb.pref_returns is not None
+
+
+def test_exp15_config_loads() -> None:
+    path = Path(__file__).resolve().parents[2] / "refactor" / "exp15_agent57_500u.json"
+    cfg = load_config(path)
+    assert cfg.run_name == "EXP-15-agent57-500u"
+    assert cfg.ppo.agent57.enabled is True
+    assert cfg.ppo.agent57.n_policies == 8
+    assert cfg.model.pref_value_head is True

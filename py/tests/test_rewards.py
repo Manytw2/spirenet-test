@@ -304,3 +304,22 @@ def test_reasonless_loss_is_a_death(R: dict[str, int], rooms: RoomIds) -> None:
     """TERMINAL_REASON NONE (hosts predating errata-v1) keeps the old reading: RESULT=LOSS is a death."""
     frames = run_frames(R, Result.WIN)[:-1] + [terminal_frame(Result.LOSS, 3, R["Boss"], [0], reason=0, steps=10)]
     assert episode_targets([frame_facts(f) for f in frames], rooms, CFG).outcome == Outcome.LOSS
+
+
+def test_combat_hp_loss_only_labels_won_monster_and_elite_fights(R, rooms) -> None:
+    facts = [frame_facts(f) for f in run_frames(R, Result.LOSS)]
+    # Counters persist across later frames, including when entering the next fight.
+    facts = [f._replace(combats_won=int(i >= 3) + int(i >= 6)) for i, f in enumerate(facts)]
+    targets = episode_targets(facts, rooms, CFG)
+    np.testing.assert_allclose(
+        targets.combat_hp_loss,
+        [np.nan, 0.1, 0.1, np.nan, np.nan, 0.2, np.nan, np.nan, np.nan, np.nan],
+        atol=1e-7,
+    )
+    prefix = episode_targets(facts[:3], rooms, CFG)
+    assert np.isnan(prefix.combat_hp_loss).all()
+
+    # The host may publish an event-started fight as a Monster room.
+    facts[0] = facts[0]._replace(total_floor=1, room_type=R["Event"], kind=Kind.EVENT)
+    event_targets = episode_targets(facts, rooms, CFG)
+    assert np.isnan(event_targets.combat_hp_loss[1:3]).all()

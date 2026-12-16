@@ -1413,7 +1413,9 @@ def actor_main(cfg_d: dict[str, Any], slot: int, incarnation: int, channel: tupl
                       hard_case_seed=(cfg.hard_case.seed, cfg.seed, cfg.run_start, slot, incarnation),
                       hard_case_exclude=excluded_seeds,
                       random_ban=cfg.random_ban if cfg.random_ban.on else None,
-                      random_ban_seed=(cfg.random_ban.seed, cfg.seed, cfg.run_start, slot, incarnation))
+                      random_ban_seed=(cfg.random_ban.seed, cfg.seed, cfg.run_start, slot, incarnation),
+                      agent57=cfg.ppo.agent57 if cfg.ppo.agent57.enabled else None,
+                      agent57_seed=int(cfg.seed) + int(slot) * 1000 + int(incarnation))
         t_check = [0.0]
 
         def should_stop() -> bool:
@@ -2380,7 +2382,7 @@ def _learner_fields(m: dict[str, Any]) -> dict[str, Any]:
             "conf_keep", "conf_tau", "conf_taken", "conf_dropped", "kept", "conf_share_by_kind",
             "conf_exempt_kept", "conf_policy_only", "conf_pol_kept",
             "conf_unbiased_mode", "conf_ipw_weight_mean",
-            "potion_explore_frames", "potion_explore_uses", "potion_explore_share",
+            "potion_explore_frames", "potion_explore_uses", "potion_explore_share", "combat_hp_loss_by_room",
             "rloo_groups", "rloo_children", "rloo_shift_std", "shaping_scale",
             "exit_loss", "exit_buffer_n", "exit_ingested", "exit_evicted", "exit_corrupt_skipped",
             "exit_target_prob_mean", "exit_top1_acc", "exit_step_kl", "exit_grad_norm", "exit_lr_scale",
