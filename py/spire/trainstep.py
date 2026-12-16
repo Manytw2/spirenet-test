@@ -565,7 +565,7 @@ class MicroStepper:
             ce = -(p_tgt * F.log_softmax(out["value_logits"], dim=-1)).sum(-1)
             loss_v = (ce * vw).sum() / v_den
         elif "value_norm" in out and "pref_value_norm" in out:
-            orig_net = getattr(self.net, "_orig_mod", self.net)
+            orig_net = getattr(self.model, "_orig_mod", self.model)
             ret_main_n = (ret - orig_net.popart_mean[0]) / orig_net.popart_std[0]
             err2 = (out["value_norm"] - ret_main_n).square()
             loss_v_main = 0.5 * (err2 * vw).sum() / v_den * den[D_VSCALE]
