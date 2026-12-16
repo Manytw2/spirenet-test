@@ -116,6 +116,7 @@ class Facts(NamedTuple):
     deck_count: float = 0.0
     n_relics: float = 0.0
     n_potions: float = 0.0
+    combats_won: int = 0
 
     @property
     def terminal(self) -> bool:
@@ -131,7 +132,7 @@ _TRUNC = frozenset(int(r) for r in TRUNCATION_REASONS)
 _CAPS = frozenset((int(TerminalReason.DECISION_CAP), int(TerminalReason.COMBAT_TURN_CAP)))
 _LOSS = int(Result.LOSS)
 (_MSG, _RES, _KIND, _FLOOR, _ROOM, _IC, _HP, _NACT, _OVF, _ELITES, _BOSSES, _REASON,
- _GOLD, _DECK, _RELICS, _POTIONS) = range(len(Facts._fields))
+ _GOLD, _DECK, _RELICS, _POTIONS, _COMBATS) = range(len(Facts._fields))
 _HP_COLS = [int(SeatCol.HP), int(SeatCol.MAX_HP)]
 
 
@@ -175,8 +176,10 @@ def _gather_struct(indices: Sequence[int]) -> tuple[struct.Struct, int]:
     return struct.Struct(fmt), GLOBAL_OFFSET + indices[0] * 4
 
 
-assert _G_KIND < _G_FLOOR < _G_ROOM < _G_IC < _G_ELITES < _G_BOSSES < _G_REASON
-_FACT_G, _FACT_OFF = _gather_struct((_G_KIND, _G_FLOOR, _G_ROOM, _G_IC, _G_ELITES, _G_BOSSES, _G_REASON))
+_G_COMBATS = int(G.COMBATS_WON)
+_FACT_G, _FACT_OFF = _gather_struct(
+    (_G_KIND, _G_FLOOR, _G_ROOM, _G_IC, _G_COMBATS, _G_ELITES, _G_BOSSES, _G_REASON)
+)
 
 
 def frame_facts(frame: Frame) -> Facts:
@@ -184,7 +187,7 @@ def frame_facts(frame: Frame) -> Facts:
     msg = frame.msg_type
     if msg != _OBS and msg != _TERMINAL:
         raise ValueError(f"facts need an OBS or TERMINAL frame, got {frame!r}")
-    kind, floor, room, ic, elites, bosses, reason = _FACT_G.unpack_from(frame.payload, _FACT_OFF)
+    kind, floor, room, ic, combats, elites, bosses, reason = _FACT_G.unpack_from(frame.payload, _FACT_OFF)
     n = frame.rows[_SEATS_T]
     if n >= 0 and frame._tables is None:  # SEATS straight from the payload bytes
         v = _SEAT_ROWS[n].unpack_from(frame.payload, frame.offsets[_SEATS_T] * 4)
@@ -204,7 +207,7 @@ def frame_facts(frame: Frame) -> Facts:
     else:
         n_relics = n_potions = 0.0
     return Facts(msg, frame.result, kind, floor, room, bool(ic), hp, frame.n_actions, bool(frame.flags & _F_OVF),
-                 elites, bosses, reason if msg == _TERMINAL else 0, gold, deck_cnt, n_relics, n_potions)
+                 elites, bosses, reason if msg == _TERMINAL else 0, gold, deck_cnt, n_relics, n_potions, combats)
 
 
 @dataclass(frozen=True)
@@ -213,6 +216,8 @@ class RoomIds:
 
     elite: int
     boss: int
+    monster: int = -1
+    event: int = -1
 
     @classmethod
     def from_vocab(cls, vocab: Vocab) -> "RoomIds":
@@ -220,7 +225,8 @@ class RoomIds:
         missing = [n for n, i in ids.items() if i == VOCAB_UNK]
         if missing:
             raise ValueError(f"vocab enum:RoomType lacks {missing}")
-        return cls(ids["Elite"], ids["Boss"])
+        return cls(ids["Elite"], ids["Boss"], vocab.id("enum:RoomType", "Monster"),
+                   vocab.id("enum:RoomType", "Event"))
 
 
 @dataclass(frozen=True)
@@ -312,6 +318,8 @@ class EpisodeTargets:
     components64: dict[str, NDArray[np.float64]] = field(default_factory=dict)
     # PopArt dual-stream MORL: pure resource-preference shaping reward (separate from main task rewards)
     pref_rewards: F32 | None = None
+    combat_hp_loss: F32 | None = None  # NaN outside eligible completed fights
+    combat_hp_loss_room: I32 | None = None
 
 
 RESOURCE_PREFS: tuple[tuple[float, float, float, float, float], ...] = (
@@ -423,6 +431,19 @@ def episode_targets(
     if outcome == Outcome.WIN and ends[-1]:
         post[combat_id[-1]] = hp[m - 1]  # WIN TERMINAL's zero HP is a host encoding artifact
     hp_post = np.where(combat_id >= 0, post[np.maximum(combat_id, 0)] if n_combats else np.nan, np.nan)
+    fight_room = F[:m, _ROOM][start].astype(np.int32)
+    fight_loss = np.full(n_combats, np.nan, dtype=np.float32)
+    # Event encounters can report Monster while combat is active.
+    event_floors = floor[F[:, _ROOM] == rooms.event]
+    eligible = np.isin(fight_room, (rooms.monster, rooms.elite)) & ~np.isin(floor[:m][start], event_floors)
+    end_ids = combat_id[end_t]
+    won = (F[end_t + 1, _COMBATS] > F[:m, _COMBATS][start][end_ids]) & (F[end_t + 1, _MSG] == MsgType.OBS)
+    won_ids = end_ids[won & eligible[end_ids]]
+    fight_loss[won_ids] = np.maximum(0.0, hp[:m][start][won_ids] - post[won_ids])
+    combat_hp_loss = np.full(m, np.nan, dtype=np.float32)
+    combat_hp_loss_room = np.full(m, -1, dtype=np.int32)
+    combat_hp_loss[icd] = fight_loss[combat_id[icd]]
+    combat_hp_loss_room[icd] = fight_room[combat_id[icd]]
     out = EpisodeTargets(
         outcome=outcome,
         rewards=rewards.astype(np.float32),
@@ -433,6 +454,8 @@ def episode_targets(
         n_combats=n_combats,
         pref_rewards=pref_rewards,
         components64=comp,
+        combat_hp_loss=combat_hp_loss,
+        combat_hp_loss_room=combat_hp_loss_room,
     )
     if finished:
         out.win = float(outcome == Outcome.WIN)

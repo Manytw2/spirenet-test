@@ -146,6 +146,8 @@ class Segment:
     pref_values: F32 | None = None
     pref_bootstrap: float = 0.0
     pref_rewards: F32 | None = None
+    combat_hp_loss: F32 | None = None
+    combat_hp_loss_room: NDArray[np.int32] | None = None
 
     def __len__(self) -> int:
         return len(self.actions)
@@ -171,6 +173,9 @@ class Segment:
         self.rewards = t.rewards[sl].copy()
         if t.pref_rewards is not None:
             self.pref_rewards = t.pref_rewards[sl].copy()
+        if t.combat_hp_loss is not None and t.combat_hp_loss_room is not None:
+            self.combat_hp_loss = t.combat_hp_loss[sl].copy()
+            self.combat_hp_loss_room = t.combat_hp_loss_room[sl].copy()
         self.combat_id = t.combat_id[sl].copy()
         self.hp_post = np.nan_to_num(t.hp_post[sl], nan=0.0)
         self.hp_mask = t.hp_mask[sl].copy()
@@ -1091,6 +1096,8 @@ class RolloutBatch:
     # PopArt dual-stream MORL
     pref_values: F32 | None = None
     pref_rewards: F32 | None = None
+    combat_hp_loss: F32 | None = None
+    combat_hp_loss_room: NDArray[np.int32] | None = None
     pref_advantages: F32 | None = None
     pref_returns: F32 | None = None
     pref_active: NDArray[np.bool_] | None = None
@@ -1135,6 +1142,10 @@ def build_batch(segments: Sequence[Segment], gae_cfg: GAEConfig, current_version
                          rewards_c=_cat(segments, "rewards_c"), adv_c=a4[:, 1:], ret_c=a4[:, 1:] + v4[:, 1:])
     else:
         adv, ret = gae(segments, gae_cfg, values, bootstrap, rewards)
+    combat_hp_cols = {}
+    if all(s.combat_hp_loss is not None for s in segments):
+        combat_hp_cols = dict(combat_hp_loss=_cat(segments, "combat_hp_loss"),
+                              combat_hp_loss_room=_cat(segments, "combat_hp_loss_room"))
     pref_cols: dict[str, Any] = {}
     if segments[0].pref_values is not None and segments[0].pref_rewards is not None:
         p_vals = _cat(segments, "pref_values")
@@ -1202,6 +1213,7 @@ def build_batch(segments: Sequence[Segment], gae_cfg: GAEConfig, current_version
         fork_group=fork_group,
         fork_step=fork_step,
         pref_active=per_seg(lambda s: s.meta.pref_id > 0, np.bool_) if pref_cols else None,
+        **combat_hp_cols,
         **pref_cols,
         **crit_cols,
     )

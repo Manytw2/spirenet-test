@@ -2380,7 +2380,7 @@ def _learner_fields(m: dict[str, Any]) -> dict[str, Any]:
             "conf_keep", "conf_tau", "conf_taken", "conf_dropped", "kept", "conf_share_by_kind",
             "conf_exempt_kept", "conf_policy_only", "conf_pol_kept",
             "conf_unbiased_mode", "conf_ipw_weight_mean",
-            "potion_explore_frames", "potion_explore_uses", "potion_explore_share",
+            "potion_explore_frames", "potion_explore_uses", "potion_explore_share", "combat_hp_loss_by_room",
             "rloo_groups", "rloo_children", "rloo_shift_std", "shaping_scale",
             "exit_loss", "exit_buffer_n", "exit_ingested", "exit_evicted", "exit_corrupt_skipped",
             "exit_target_prob_mean", "exit_top1_acc", "exit_step_kl", "exit_grad_norm", "exit_lr_scale",
