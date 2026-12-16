@@ -44,7 +44,7 @@ from .kickstart import distil_sums, kick_loss, smooth_table
 from .critic import empty_crit
 from .model import CAPTURE_LOCK, SpireNet, capture_graph, hl_gauss_probs, packed_layout, packed_views
 from .rules import teach_loss
-from .schema import ActionCol
+from .schema import ActionCol, Kind
 from .taste import taste_log_prob
 from .temperature import tempered_log_probs
 from .tokenize import BatchShape, Ent, SampleBlock, Tokenizer
@@ -513,7 +513,8 @@ class MicroStepper:
             pot_mask = batch_potion_mask(r.views, self._choice_verb_slot)
             logp_beh = potion_mix_log_probs(logp_beh, legal, pot_mask, pf[:, C_POTEPS])
         if cfg.macro_top1_mask_prob > 0.0:
-            logp_beh = top1_mask_log_probs(logp_beh, legal, pf[:, C_COMBAT] == 0, cfg.macro_top1_mask_prob)
+            macro_active = (pf[:, C_COMBAT] == 0) & (pi[:, 1] != int(Kind.TREASURE))
+            logp_beh = top1_mask_log_probs(logp_beh, legal, macro_active, cfg.macro_top1_mask_prob)
         a = pi[:, 0]
         valid = pf[:, C_VALID] > 0
         chosen_legal = legal.gather(1, a[:, None]).squeeze(1)

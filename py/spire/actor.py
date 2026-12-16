@@ -559,6 +559,7 @@ class _Launched:
     greedy_rows: np.ndarray | None = None  # scouts: arg-max on these rows, no exploration mixture (practice v1.1)
     pot_eps: np.ndarray | None = None  # per-row combat potion exploration weight (0 outside target rooms)
     pot_mask: np.ndarray | None = None  # (n, A) bool Verb.USE_POTION action mask
+    macro_active: np.ndarray | None = None  # per-row macro top-1 anti-mask eligibility (excludes combat & TREASURE)
 
 
 _N_VC = 3  # the critic tower's outputs per row, after logits | value (notes/critic/contract.md 3)
@@ -869,6 +870,7 @@ class TorchPolicy:
         exploration = (None if self._exploration is None or greedy_rows is not None else
                        self._exploration[kinds_row])
         combat = combat_steps(kinds_row, in_combat_row)
+        macro_active = ((~combat) & (kinds_row != int(Kind.TREASURE))) if self.macro_top1_mask_prob > 0.0 else None
         pot_eps: np.ndarray | None = None
         if self._potion_room_ids is not None and greedy_rows is None:
             room_row = enc.raw[g0, self._room_type_slot]
@@ -885,7 +887,7 @@ class TorchPolicy:
             pot_mask = (encoded_potion_mask(enc, lo, hi, self._verb_slot, na_out)
                         if pot_eps is not None else None)
             return _Launched(lv, None, None, None, t1 - t0, time.perf_counter_ns() - t1, exploration, choices, combat, rng,
-                             greedy_rows, pot_eps, pot_mask)
+                             greedy_rows, pot_eps, pot_mask, macro_active)
         nat = self.tok.shape_encoded(enc, lo, hi)
         shape = self._grow_shape(self.runner.pad_shape(nat))
         free = self._staging.get(shape)
@@ -906,7 +908,7 @@ class TorchPolicy:
         pot_mask = (encoded_potion_mask(enc, lo, hi, self._verb_slot, shape.actions)
                     if pot_eps is not None else None)
         return _Launched(host, ev, shape, stage, t1 - t0, time.perf_counter_ns() - t1, exploration, choices, combat, rng,
-                         greedy_rows, pot_eps, pot_mask)
+                         greedy_rows, pot_eps, pot_mask, macro_active)
 
     def _new_stage(self, shape: BatchShape) -> dict[str, Any]:
         """Pinned host buffers for one in-flight batch of ``shape``: every batch tensor packed into
@@ -934,7 +936,7 @@ class TorchPolicy:
         a, logp, ent, logp_all = self._sample_all(lv[:, :na], handle.exploration, handle.choice_keys,
                                                   temps if self.combat_temperature != 1.0 else None, handle.rng,
                                                   handle.greedy_rows, pot_eps=handle.pot_eps, pot_mask=handle.pot_mask,
-                                                  macro_active=(~handle.combat if self.macro_top1_mask_prob > 0.0 else None))
+                                                  macro_active=handle.macro_active)
         pot_active = None
         if handle.pot_eps is not None and handle.pot_mask is not None:
             pot_active = (handle.pot_eps > 0.0) & (np.isfinite(lv[:, :na]) & handle.pot_mask).any(1)

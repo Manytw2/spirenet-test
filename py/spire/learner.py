@@ -2204,7 +2204,8 @@ class Learner:
                 assert T.pot_eps is not None
                 logp_beh = potion_mix_log_probs(logp_beh, legal, out["potion_mask"], T.pot_eps[i])
             if cfg.macro_top1_mask_prob > 0.0 and T.combat is not None:
-                logp_beh = top1_mask_log_probs(logp_beh, legal, ~T.combat[i], cfg.macro_top1_mask_prob)
+                macro_active = (~T.combat[i]) & (T.kinds[i] != int(Kind.TREASURE))
+                logp_beh = top1_mask_log_probs(logp_beh, legal, macro_active, cfg.macro_top1_mask_prob)
             a = T.actions[i]
             chosen_legal = legal.gather(1, a[:, None]).squeeze(1)
             pm = T.pol_mask[i] & chosen_legal
