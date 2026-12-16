@@ -11,7 +11,7 @@ foreach ($cfg in @(
     "refactor/exp10_D_dual_top1_500u.json"
 )) {
     "--- Running $cfg at $(Get-Date) ---" | Out-File -FilePath $log -Append -Encoding utf8
-    python -B -m spire.train --config $cfg *>> $log
+    & py\.venv\Scripts\python.exe -B -m spire.train --config $cfg *>> $log
     "--- Finished $cfg at $(Get-Date) ---" | Out-File -FilePath $log -Append -Encoding utf8
 }
 "=== EXP-10 ALL DONE at $(Get-Date) ===" | Out-File -FilePath $log -Append -Encoding utf8
