@@ -54,7 +54,8 @@ from .critic import CriticPPOConfig
 from .critic_migration import migrate_critic_optimizer, migrate_critic_weights, tower_init_state
 from .distributions import (DEFAULT_POTION_EXPLORATION_ROOMS, batch_choice_keys, batch_potion_mask,
                             choice_uniform_probs, exploration_table, kind_coefficients, legal_uniform_log_probs,
-                            potion_eligible_mask, potion_mix_log_probs, resolve_room_ids, uniform_cross_entropy)
+                            potion_eligible_mask, potion_mix_log_probs, resolve_room_ids, top1_mask_log_probs,
+                            uniform_cross_entropy)
 from .exit_buffer import ExitBuffer
 from .hlgauss_migration import migrate_hlgauss_optimizer, migrate_hlgauss_weights
 from .model import SpireNet, hl_gauss_probs, migrate_public_history_weights, state_to_cpu
@@ -198,6 +199,8 @@ class PPOConfig:
     # behaviour temperature of combat steps (spire.temperature): the actor samples softmax(z / T) in fights and stores
     # T per step (rollout column beh_temp); the learner's log q(a) uses the stored value. 1.0 = off
     combat_temperature: float = 1.0
+    # EXP-10: probability of masking the Top-1 legal action on non-combat macro steps (exact PPO behaviour accounting)
+    macro_top1_mask_prob: float = 0.0
     # unbiased combat potion exploration in configured enum:RoomType rooms (0.0 = off, omitted from config dicts)
     potion_exploration: float = 0.0
     potion_exploration_rooms: tuple[str, ...] = DEFAULT_POTION_EXPLORATION_ROOMS
@@ -2200,6 +2203,8 @@ class Learner:
             if self._potion_eps > 0.0:
                 assert T.pot_eps is not None
                 logp_beh = potion_mix_log_probs(logp_beh, legal, out["potion_mask"], T.pot_eps[i])
+            if cfg.macro_top1_mask_prob > 0.0 and T.combat is not None:
+                logp_beh = top1_mask_log_probs(logp_beh, legal, ~T.combat[i], cfg.macro_top1_mask_prob)
             a = T.actions[i]
             chosen_legal = legal.gather(1, a[:, None]).squeeze(1)
             pm = T.pol_mask[i] & chosen_legal

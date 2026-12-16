@@ -65,6 +65,7 @@ from .distributions import (
     exploration_table,
     potion_eligible_mask,
     potion_mix_log_probs_numpy,
+    top1_mask_log_probs_numpy,
     resolve_room_ids,
     sample_choice_keys,
     sample_potion_mask,
@@ -596,6 +597,7 @@ class TorchPolicy:
                  exploration_choice_uniform: bool = False, exclude_discard_potion_uniform: bool = False,
                  compile_model: bool = False, frozen: bool = False,
                  combat_temperature: float = 1.0, critic: bool = False, include_pwin: bool = False,
+                 macro_top1_mask_prob: float = 0.0,
                  potion_exploration: float = 0.0,
                  potion_exploration_rooms: tuple[str, ...] = DEFAULT_POTION_EXPLORATION_ROOMS) -> None:
         """``critic`` (a critic run's training actor, notes/critic/contract.md 3): every launch takes the frames'
@@ -618,6 +620,7 @@ class TorchPolicy:
         assert combat_temperature == 1.0 or (mode == "sample" and temperature == 1.0), \
             "a combat temperature is a sampling-policy behaviour on top of temperature 1"
         self.combat_temperature = float(combat_temperature)
+        self.macro_top1_mask_prob = float(macro_top1_mask_prob)
         assert np.isfinite(potion_exploration) and 0.0 <= potion_exploration < 1.0, \
             f"potion_exploration {potion_exploration}: 0 <= eps < 1"
         assert potion_exploration == 0.0 or (mode == "sample" and temperature == 1.0), \
@@ -930,7 +933,8 @@ class TorchPolicy:
         na = lv.shape[1] - self._n_out  # actions: logits | value (| vc)
         a, logp, ent, logp_all = self._sample_all(lv[:, :na], handle.exploration, handle.choice_keys,
                                                   temps if self.combat_temperature != 1.0 else None, handle.rng,
-                                                  handle.greedy_rows, pot_eps=handle.pot_eps, pot_mask=handle.pot_mask)
+                                                  handle.greedy_rows, pot_eps=handle.pot_eps, pot_mask=handle.pot_mask,
+                                                  macro_active=(~handle.combat if self.macro_top1_mask_prob > 0.0 else None))
         pot_active = None
         if handle.pot_eps is not None and handle.pot_mask is not None:
             pot_active = (handle.pot_eps > 0.0) & (np.isfinite(lv[:, :na]) & handle.pot_mask).any(1)
@@ -956,7 +960,8 @@ class TorchPolicy:
     def _sample_all(self, logits: np.ndarray, exploration: np.ndarray | None = None,
                     choice_keys: np.ndarray | None = None, temps: np.ndarray | None = None,
                     rng: np.random.Generator | None = None, greedy_rows: np.ndarray | None = None,
-                    *, pot_eps: np.ndarray | None = None, pot_mask: np.ndarray | None = None
+                    *, pot_eps: np.ndarray | None = None, pot_mask: np.ndarray | None = None,
+                    macro_active: np.ndarray | None = None
                     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """:meth:`_sample` plus the log-probs of every row (0 at illegal rows). ``temps``: the per-row behaviour
         temperature (spire.temperature; the base policy of a row is softmax(logits / T)). ``greedy_rows`` (a scout
@@ -988,6 +993,10 @@ class TorchPolicy:
             logp_all, probs, pot_active = potion_mix_log_probs_numpy(logp_all, legal, pot_mask, pot_eps)
             if pot_active.any():
                 zm = np.where(pot_active[:, None], np.where(legal, logp_all, -np.inf), zm)
+        if macro_active is not None and self.macro_top1_mask_prob > 0.0:
+            logp_all, probs, m_act = top1_mask_log_probs_numpy(logp_all, legal, macro_active, self.macro_top1_mask_prob)
+            if m_act.any():
+                zm = np.where(m_act[:, None], np.where(legal, logp_all, -np.inf), zm)
         if self.mode == "greedy":
             a = zm.argmax(1)
         else:
@@ -1943,6 +1952,13 @@ class Actor:
                 if env.random_ban_vec is not None:
                     bc[i] = env.random_ban_vec
         samples = enc.samples()  # views share the encoded side record used by inference/storage
+        if self.store is not None and self.store.reward_cfg.dual_faction:
+            rcfg = self.store.reward_cfg
+            fslot = tok.faction_slot
+            for i, env in enumerate(ready):
+                f = rcfg.faction_of(env.env_id)
+                if f:
+                    samples[i].raw[0, fslot] = f
         if self.plans is not None and self._pack_plan_cond and kind == _PLAIN:
             for i, env in enumerate(ready):
                 if env.plan_id > 0:

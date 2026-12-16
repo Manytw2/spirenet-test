@@ -38,7 +38,8 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 from .distributions import (batch_choice_keys, batch_potion_mask, choice_uniform_probs, exploration_table,
-                            kind_coefficients, legal_uniform_log_probs, potion_mix_log_probs, uniform_cross_entropy)
+                            kind_coefficients, legal_uniform_log_probs, potion_mix_log_probs, top1_mask_log_probs,
+                            uniform_cross_entropy)
 from .kickstart import distil_sums, kick_loss, smooth_table
 from .critic import empty_crit
 from .model import CAPTURE_LOCK, SpireNet, capture_graph, hl_gauss_probs, packed_layout, packed_views
@@ -511,6 +512,8 @@ class MicroStepper:
         if cfg.potion_exploration > 0.0:
             pot_mask = batch_potion_mask(r.views, self._choice_verb_slot)
             logp_beh = potion_mix_log_probs(logp_beh, legal, pot_mask, pf[:, C_POTEPS])
+        if cfg.macro_top1_mask_prob > 0.0:
+            logp_beh = top1_mask_log_probs(logp_beh, legal, pf[:, C_COMBAT] == 0, cfg.macro_top1_mask_prob)
         a = pi[:, 0]
         valid = pf[:, C_VALID] > 0
         chosen_legal = legal.gather(1, a[:, None]).squeeze(1)

@@ -1235,6 +1235,7 @@ def acting_policy(cfg: TrainConfig, tok: Tokenizer, catalog: Catalog | None, dev
                        exploration_choice_uniform=cfg.ppo.exploration_choice_uniform,
                        exclude_discard_potion_uniform=cfg.ppo.exclude_discard_potion_uniform, compile_model=a.compile,
                        frozen=frozen, combat_temperature=cfg.ppo.combat_temperature,
+                       macro_top1_mask_prob=cfg.ppo.macro_top1_mask_prob,
                        critic=cfg.ppo.critic is not None, potion_exploration=cfg.ppo.potion_exploration,
                        potion_exploration_rooms=cfg.ppo.potion_exploration_rooms)
 

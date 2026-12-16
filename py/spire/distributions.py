@@ -1,6 +1,7 @@
 """Legal-row or choice-uniform behaviour mixtures, shared by eager and captured PPO."""
 from __future__ import annotations
 
+import math
 import numpy as np
 import torch
 from torch import Tensor
@@ -253,3 +254,58 @@ def potion_mix_log_probs_numpy(logp: np.ndarray, legal: np.ndarray, potion_mask:
     out_logp = np.where(legal & active, mixed, np.where(legal, logp, 0.0))
     out_probs = np.where(legal, np.exp(out_logp), 0.0)
     return out_logp, out_probs, active_1d
+
+
+def top1_mask_log_probs(logp: Tensor, legal: Tensor, active_1d: Tensor, prob: float) -> Tensor:
+    """Behaviour log-probs when the Top-1 legal action is masked with probability ``prob`` on ``active_1d`` rows.
+
+    q(a*) = (1 - p) pi(a*); q(a != a*) = (1 - p) pi(a) + p * pi(a) / sum_{b != a*} pi(b).
+    Rows with <2 legal actions or ``active_1d == False`` are unchanged.
+    """
+    if prob <= 0.0:
+        return logp
+    n_legal = legal.sum(-1)
+    act = active_1d & (n_legal >= 2)
+    masked_lp = logp.masked_fill(~legal, float("-inf"))
+    top1 = masked_lp.argmax(-1, keepdim=True)
+    is_top1 = torch.zeros_like(legal).scatter_(1, top1, True)
+    other_legal = legal & ~is_top1
+    other_lp = logp.masked_fill(~other_legal, float("-inf"))
+    other_mx = other_lp.max(-1, keepdim=True).values
+    safe_mx = torch.where(torch.isfinite(other_mx), other_mx, torch.zeros_like(other_mx))
+    log_other_sum = safe_mx + torch.where(other_legal, (other_lp - safe_mx).exp(), torch.zeros_like(logp)).sum(-1, keepdim=True).clamp_min(1e-30).log()
+    log_1mp = math.log1p(-prob)
+    log_p = math.log(prob)
+    top1_q = logp + log_1mp
+    other_q = torch.logaddexp(logp + log_1mp, logp - log_other_sum + log_p)
+    q = torch.where(is_top1, top1_q, other_q)
+    return torch.where(legal & act[:, None], q, torch.where(legal, logp, torch.zeros_like(logp)))
+
+
+def top1_mask_log_probs_numpy(logp: np.ndarray, legal: np.ndarray, active_1d: np.ndarray,
+                              prob: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Numpy counterpart of :func:`top1_mask_log_probs` for the actor sampler."""
+    n_legal = legal.sum(1)
+    act = np.asarray(active_1d, dtype=bool) & (n_legal >= 2) & (prob > 0.0)
+    if not act.any():
+        probs = np.where(legal, np.exp(logp), 0.0)
+        return logp, probs, act
+    lp = logp.astype(np.float64)
+    masked_lp = np.where(legal, lp, -np.inf)
+    top1 = masked_lp.argmax(1)
+    is_top1 = np.zeros_like(legal)
+    is_top1[np.arange(len(top1)), top1] = True
+    other_legal = legal & ~is_top1
+    other_lp = np.where(other_legal, lp, -np.inf)
+    other_mx = np.where(act[:, None], other_lp.max(1, keepdims=True), 0.0)
+    safe_mx = np.where(np.isfinite(other_mx), other_mx, 0.0)
+    other_sum = np.where(other_legal, np.exp(other_lp - safe_mx), 0.0).sum(1, keepdims=True)
+    log_other_sum = safe_mx + np.log(np.maximum(other_sum, 1e-30))
+    log_1mp = math.log1p(-prob)
+    log_p = math.log(prob)
+    top1_q = lp + log_1mp
+    other_q = np.logaddexp(lp + log_1mp, lp - log_other_sum + log_p)
+    q = np.where(is_top1, top1_q, other_q)
+    out_logp = np.where(legal & act[:, None], q, np.where(legal, lp, 0.0))
+    out_probs = np.where(legal, np.exp(out_logp), 0.0)
+    return out_logp, out_probs, act

@@ -214,10 +214,28 @@ class RewardConfig:
     gamma: float = 0.9998  # must equal the advantage estimator's per-decision gamma
     kills: str = "counters"  # "counters": host GLOBAL[ELITES_WON / BOSSES_WON]; "rooms": inferred (old rule)
     caps_as_failure: bool = True  # policy-caused caps: death reward, zero terminal potential, no bootstrap
+    dual_faction: bool = False  # EXP-10: split envs into Faction 0 (base) and Faction 1 (terminal-focused)
+    faction_b_floor: float = 0.0
+    faction_b_elite: float = 0.0
+    faction_stride: int = 6  # env_id // faction_stride % 2 (6 = 1 full 6-char lineup per faction per actor)
 
     def __post_init__(self) -> None:
         if self.kills not in ("counters", "rooms"):
             raise ValueError(f"RewardConfig.kills must be 'counters' or 'rooms', got {self.kills!r}")
+
+    def faction_of(self, env_id: int) -> int:
+        if not self.dual_faction:
+            return 0
+        return (int(env_id) // max(1, int(self.faction_stride))) % 2
+
+    def for_faction(self, faction: int) -> "RewardConfig":
+        if not self.dual_faction or faction == 0:
+            return self
+        return RewardConfig(
+            floor=self.faction_b_floor, elite=self.faction_b_elite,
+            boss=self.boss, win=self.win, death=self.death, hp_coef=self.hp_coef,
+            gamma=self.gamma, kills=self.kills, caps_as_failure=self.caps_as_failure,
+        )
 
 
 class Outcome(IntEnum):

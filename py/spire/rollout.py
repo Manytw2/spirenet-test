@@ -669,7 +669,8 @@ class RolloutStore:
         if tr.n_steps == tr.base:
             self._drop(env_id, "aborted")
             return Outcome.ABORTED
-        targets = episode_targets([*tr.facts, terminal], self.rooms, self.reward_cfg)
+        rcfg = self.reward_cfg.for_faction(self.reward_cfg.faction_of(env_id))
+        targets = episode_targets([*tr.facts, terminal], self.rooms, rcfg)
         if tr.scout:  # nothing to release: counted in scout_stats
             del self._tracks[env_id]
             if targets.outcome.dropped:
@@ -728,7 +729,8 @@ class RolloutStore:
             self._drop(env_id, "overflow")
             return
         if tr.n_steps > tr.base:
-            targets = episode_targets([*tr.facts, next_facts], self.rooms, self.reward_cfg)
+            rcfg = self.reward_cfg.for_faction(self.reward_cfg.faction_of(env_id))
+            targets = episode_targets([*tr.facts, next_facts], self.rooms, rcfg)
             tr.pending.append(tr.open.seal(tr.meta, SegmentEnd.TRUNCATED, next_value,
                                            next_sample if self.cfg.keep_bootstrap_sample else None, self.advice, self.judged, self.taste, self.beh_temp,
                                            critic=self.critic, boot_c=next_values_c,
@@ -784,7 +786,8 @@ class RolloutStore:
 
     def _force_release(self, tr: _Track) -> None:
         # Every sealed segment has its next step recorded, so its rewards are known.
-        self._release(tr, episode_targets(tr.facts, self.rooms, self.reward_cfg), len(tr.pending))
+        rcfg = self.reward_cfg.for_faction(self.reward_cfg.faction_of(tr.meta.env_id))
+        self._release(tr, episode_targets(tr.facts, self.rooms, rcfg), len(tr.pending))
         tr.stats.forced_releases += 1
 
 
