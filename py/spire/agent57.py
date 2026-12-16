@@ -15,9 +15,15 @@ from numpy.typing import NDArray
 import torch
 from torch import Tensor, nn
 
+from .schema import Kind, VOCAB_UNK
+from .vocab import CHARACTERS, _NAMED
+
 F32 = NDArray[np.float32]
 
-RND_OBS_DIM = 14
+_KIND_DIM = max(Kind) + 1
+_ROOM_DIM = 2 + len(_NAMED["enum:RoomType"])
+_CHAR_DIM = 2 + len(CHARACTERS)
+RND_OBS_DIM = 11 + _KIND_DIM + _ROOM_DIM + _CHAR_DIM
 
 
 @dataclass(frozen=True)
@@ -34,11 +40,14 @@ class Agent57Config:
     rnd_out: int = 64
     rnd_lr: float = 1e-4
     rnd_update_proportion: float = 0.25
+    rnd_warmup_updates: int = 3
     ucb_window: int = 160
     ucb_beta: float = 1.0
     ucb_eps: float = 0.1
 
     def __post_init__(self) -> None:
+        if not 0.0 <= self.rnd_update_proportion <= 1.0 or self.rnd_warmup_updates < 0:
+            raise ValueError("Agent57 requires an RND update proportion in [0, 1] and nonnegative warmup")
         if self.n_policies < 1:
             raise ValueError(f"Agent57Config.n_policies must be >= 1, got {self.n_policies}")
         if not (0.0 < self.gamma_min <= self.gamma_max < 1.0):
@@ -100,7 +109,8 @@ def extract_rnd_obs(facts: Sequence[object], char_id: int = 0) -> F32:
     """
     m = len(facts)
     out = np.zeros((m, RND_OBS_DIM), dtype=np.float32)
-    c_norm = float(char_id) / 8.0
+    char_index = char_id if 0 <= char_id < _CHAR_DIM else VOCAB_UNK
+    out[:, 11 + _KIND_DIM + _ROOM_DIM + char_index] = 1.0
     for i, f in enumerate(facts):
         floor = float(getattr(f, "total_floor", 0))
         out[i, 0] = floor / 55.0
@@ -114,9 +124,12 @@ def extract_rnd_obs(facts: Sequence[object], char_id: int = 0) -> F32:
         out[i, 8] = float(getattr(f, "bosses_won", 0)) / 3.0
         out[i, 9] = float(getattr(f, "combats_won", 0)) / 30.0
         out[i, 10] = 1.0 if getattr(f, "in_combat", False) else 0.0
-        out[i, 11] = float(getattr(f, "kind", 0)) / 16.0
-        out[i, 12] = float(getattr(f, "room_type", 0)) / 10.0
-        out[i, 13] = c_norm
+        kind = int(getattr(f, "kind", 0))
+        room = int(getattr(f, "room_type", 0))
+        if 0 <= kind < _KIND_DIM:
+            out[i, 11 + kind] = 1.0
+        room_index = room if 0 <= room < _ROOM_DIM else VOCAB_UNK
+        out[i, 11 + _KIND_DIM + room_index] = 1.0
     return out
 
 
@@ -182,6 +195,8 @@ class RNDModule(nn.Module):
     @torch.no_grad()
     def intrinsic_rewards(self, obs: Tensor, *, update_stats: bool = True) -> tuple[Tensor, float]:
         """Compute normalized RND intrinsic rewards (B,) and raw mean squared error."""
+        if obs.shape[0] == 0:
+            return obs.new_zeros(0), 0.0
         if update_stats:
             self.obs_rms.update(obs)
         x = self._norm_obs(obs)
@@ -190,7 +205,8 @@ class RNDModule(nn.Module):
         raw_err = (p - t).square().mean(dim=-1)
         if update_stats:
             self.rew_rms.update(raw_err)
-        norm_rew = (raw_err / self.rew_rms.var.sqrt().clamp_min(1e-3)).clamp(0.0, 5.0)
+        scale = (self.rew_rms.mean.square() + self.rew_rms.var).sqrt().clamp_min(1e-3)
+        norm_rew = (raw_err / scale).clamp(0.0, 5.0)
         return norm_rew, float(raw_err.mean().item())
 
     def loss(self, obs: Tensor, *, update_proportion: float = 0.25) -> Tensor:
@@ -225,6 +241,7 @@ class SlidingWindowUCB:
         self._counts = np.zeros(self.n_policies, dtype=np.int64)
         self._sums = np.zeros(self.n_policies, dtype=np.float64)
         self._total_pulls = 0
+        self.char_ema: dict[int, float] = {}
 
     def select(self) -> int:
         # Round-robin until every policy has at least 1 completed episode in the window
@@ -243,9 +260,13 @@ class SlidingWindowUCB:
         self._total_pulls += 1
         return int(np.argmax(scores))
 
-    def update(self, policy_id: int, ext_return: float) -> None:
+    def update(self, policy_id: int, ext_return: float, *, char_id: int | None = None) -> None:
         pid = int(policy_id) % self.n_policies
         val = float(ext_return)
+        if char_id is not None:
+            baseline = self.char_ema.get(char_id, val)
+            val -= baseline
+            self.char_ema[char_id] = baseline + 0.05 * val
         if len(self._history) == self._history.maxlen:
             old_pid, old_val = self._history.popleft()
             self._counts[old_pid] -= 1

@@ -1072,7 +1072,6 @@ class _Env:
     deadline: float = 0.0  # monotonic seconds
     discard: bool = False  # waiting for the re-sent OBS after an ERROR, then RESET
     dead: bool = False
-    ep_idx: int = 0
     policy_id: int = 0
     a57_gamma: float = 0.0
     a57_beta: float = 0.0
@@ -1449,13 +1448,14 @@ class Actor:
         if agent57 is not None and agent57.enabled:
             from .agent57 import Agent57Schedule, SlidingWindowUCB
             self.a57_schedule = Agent57Schedule(agent57)
-            self.a57_ucb = SlidingWindowUCB(
-                agent57.n_policies,
-                window=agent57.ucb_window,
-                beta=agent57.ucb_beta,
-                eps=agent57.ucb_eps,
-                seed=int(agent57_seed),
-            )
+            if store is not None and config.mode != "eval":
+                self.a57_ucb = SlidingWindowUCB(
+                    agent57.n_policies,
+                    window=agent57.ucb_window,
+                    beta=agent57.ucb_beta,
+                    eps=agent57.ucb_eps,
+                    seed=int(agent57_seed),
+                )
         if plans is not None and plans.on:
             assert config.mode == "train", "plan conditioning in Actor requires train mode"
             lib = plan_library if plan_library is not None else PlanLibrary.load(plans.file, tokenizer.vocab, catalog)
@@ -1861,6 +1861,7 @@ class Actor:
             env.auto_steps += f.auto_steps
             env.terminal = f
             result = terminal_result_name(f.result, facts.terminal_reason)
+            outcome = None
             if self.store is not None and self.store.in_episode(env.env_id):
                 outcome = self.store.end_episode(env.env_id, facts)
                 if outcome == Outcome.OVERFLOW:
@@ -1874,9 +1875,10 @@ class Actor:
                 env.scout_combat_floor = -1
             if env.fight is not None:
                 self._fight_terminal(env, result)
-            if self.a57_ucb is not None and not env.scout and env.kid is None:
-                ext_ret = float(facts.total_floor) / 51.0 + (1.0 if result == "win" else 0.0)
-                self.a57_ucb.update(env.policy_id, ext_ret)
+            if (self.a57_ucb is not None and not env.scout and env.kid is None
+                    and outcome in (Outcome.WIN, Outcome.LOSS) and not facts.truncated):
+                ext_ret = float(facts.total_floor) / 51.0 + float(outcome == Outcome.WIN)
+                self.a57_ucb.update(env.policy_id, ext_ret, char_id=env.job.characters[0])
             self._end_episode(env, result, "")
             self._start_episode(env)
             return
@@ -2248,7 +2250,10 @@ class Actor:
                     assert lp_sc is not None and vl_sc is not None
                     fa = facts[i]
                     if env.scout_combat_id is not None and (not fa.in_combat or fa.total_floor != env.scout_combat_floor):
-                        store.truncate_episode(env.scout_combat_id, stored_facts, vl_sc[k], b.samples[i])
+                        store.truncate_episode(
+                            env.scout_combat_id, stored_facts, vl_sc[k], b.samples[i],
+                            next_pref_value=None if out.pref_values is None else float(out.pref_values[i - lo]),
+                        )
                         gym.counters.scout_combat_won += 1
                         env.scout_combat_id = None
                         env.scout_combat_floor = -1
@@ -2436,7 +2441,8 @@ class Actor:
         if pivot_evals:
             for i in pivot_evals:
                 self._complete_plan_pivot(envs[i], frames[i], facts[i], float(value[i - lo]), b.samples[i],
-                                          None if out.values_c is None else out.values_c[i - lo])
+                                          None if out.values_c is None else out.values_c[i - lo],
+                                          None if out.pref_values is None else float(out.pref_values[i - lo]))
         if b.kind == _CHILDREN:
             gym = cast(_Gym, self.gym)
             gym.counters.decisions += len(live)
@@ -2444,7 +2450,8 @@ class Actor:
             gym.counters.neighbour_decisions += sum(1 for i in live if cast(_Kid, envs[i].kid).neighbour)
             for i in finals:
                 self._fight_won(envs[i], facts[i], float(value[i - lo]), b.samples[i],
-                                None if out.values_c is None else out.values_c[i - lo])
+                                None if out.values_c is None else out.values_c[i - lo],
+                                None if out.pref_values is None else float(out.pref_values[i - lo]))
         elif b.kind == _SCOUTS:
             for i in live:
                 kid = envs[i].kid
@@ -2624,16 +2631,14 @@ class Actor:
                         env.plan_pivot_floor = int(rng.integers(self.plans.pivot_floor_min,
                                                                 self.plans.pivot_floor_max + 1))
                         env.plan_pivot_target = self.plan_lib.sample_plan(rng, exclude=pid)
-            if self.store is not None:
-                if self.a57_ucb is not None and self.a57_schedule is not None and not env.scout and env.kid is None:
+            env.policy_id = 0
+            env.a57_gamma = env.a57_beta = 0.0
+            if self.a57_schedule is not None and not env.scout and env.kid is None:
+                if self.a57_ucb is not None:
                     env.policy_id = self.a57_ucb.select()
-                    env.a57_gamma = self.a57_schedule.gamma(env.policy_id)
-                    env.a57_beta = self.a57_schedule.beta(env.policy_id)
-                    env.ep_idx += 1
-                else:
-                    env.policy_id = 0
-                    env.a57_gamma = 0.0
-                    env.a57_beta = 0.0
+                env.a57_gamma = self.a57_schedule.gamma(env.policy_id)
+                env.a57_beta = self.a57_schedule.beta(env.policy_id)
+            if self.store is not None:
                 self.store.begin_episode(env.env_id, job.characters, job.ascension,
                                          -1 if job.seed is None else seed_to_wire(job.seed),
                                          scout=env.scout, policy_id=env.policy_id,
@@ -2787,6 +2792,7 @@ class Actor:
                      **{c: env.removal[c] for c in REMOVAL_CLASSES}},
             rules={k: env.rules[k] for k in RULES_KEYS} if self.rules_mode != "mask" else {},
             gym=env.kid.fight.key if env.kid is not None else "", scout=env.scout, practice=practice or {},
+            policy_id=env.policy_id if env.a57_gamma > 0.0 else None,
             **plan_kw, **hc_kw,
         )
 
@@ -2810,14 +2816,15 @@ class Actor:
                 self.plan_stats.record_pivot(old_plan, env.plan_id)
 
     def _complete_plan_pivot(self, env: _Env, frame: Frame, fa: Facts, value_old: float, sample_old: Sample,
-                             values_c_old: np.ndarray | None) -> None:
+                             values_c_old: np.ndarray | None, pref_value_old: float | None = None) -> None:
         """Truncate the pre-pivot trajectory with unbiased V(s_pivot, old_plan), switch to new_plan, and re-queue."""
         assert self.store is not None and self.plans is not None and env.job is not None
         assert env.plan_pivot_eval
         old_plan = env.plan_id
         new_plan = env.plan_pivot_target
         if self.store.in_episode(env.env_id):
-            self.store.truncate_episode(env.env_id, fa, value_old, sample_old, values_c_old)
+            self.store.truncate_episode(env.env_id, fa, value_old, sample_old, values_c_old,
+                                        next_pref_value=pref_value_old)
         env.plan_id = new_plan
         env.plan_pivoted = True
         env.plan_pivot_eval = False
@@ -2827,7 +2834,8 @@ class Actor:
             self.plan_stats.record_pivot(old_plan, new_plan)
         job = env.job
         self.store.begin_episode(env.env_id, job.characters, job.ascension,
-                                 -1 if job.seed is None else seed_to_wire(job.seed), scout=False)
+                                 -1 if job.seed is None else seed_to_wire(job.seed), scout=False,
+                                 policy_id=env.policy_id, a57_gamma=env.a57_gamma, a57_beta=env.a57_beta)
         assert env.frame is frame
         env.t_ready = time.perf_counter_ns()
         self.ready.append(env)
@@ -3263,7 +3271,8 @@ class Actor:
         assert (fe.tag, fe.index, fe.depth, fe.episode_id) == (kid.hello.tag, kid.index, 1, kid.hello.episode_id), fe
         kid.fight_end = fe
 
-    def _fight_won(self, env: _Env, fa: Facts, value: float, sample: Sample, values_c: np.ndarray | None) -> None:
+    def _fight_won(self, env: _Env, fa: Facts, value: float, sample: Sample, values_c: np.ndarray | None,
+                   pref_value: float | None = None) -> None:
         """A child's post-fight OBS was evaluated: its episode is truncated there with that frame's value and
         sample as the bootstrap (no step, no STEP, no tracker record; the sampled action is discarded); a critic
         actor's child also bootstraps the tower with that frame's ``values_c`` (notes/critic/contract.md 3)."""
@@ -3271,7 +3280,7 @@ class Actor:
         kid = cast(_Kid, env.kid)
         cycle = env.cycle
         stored = fa if cycle is None else fa._replace(n_actions=fa.n_actions - len(cycle.active_bans))
-        self.store.truncate_episode(env.env_id, stored, value, sample, values_c)
+        self.store.truncate_episode(env.env_id, stored, value, sample, values_c, next_pref_value=pref_value)
         kid.post_hp = fa.hp_frac
         env.frame = None
         self._end_episode(env, "fight_won", "")

@@ -464,3 +464,64 @@ def test_ring_threaded_producer() -> None:
         taken.extend(got)
     th.join()
     assert [s.version_min for s in taken] == list(range(20))
+
+
+@pytest.mark.parametrize("terminate", [False, True])
+def test_agent57_successor_observation_mask_and_bootstrap(R, rooms, terminate):
+    from spire.agent57 import extract_rnd_obs
+
+    store_output = []
+    store = RolloutStore(store_output.append, rooms, config=RolloutConfig(segment_len=2, max_pending_steps=2))
+    meta = store.begin_episode(0, (2,), policy_id=7, a57_gamma=0.97, a57_beta=0.3)
+    facts = [frame_facts(obs_frame(Kind.MAP, i, R["Map"], False, [50])) for i in range(1, 5)]
+    for i, fact in enumerate(facts):
+        store.add_step(0, fact, None, 0, 0.0, 0.0, 0, pref_value=float(i + 1))
+    if terminate:
+        final = facts[-1]._replace(msg_type=terminal_frame(Result.WIN, 5, R["Map"], [50]).msg_type,
+                                   result=Result.WIN, total_floor=5)
+        assert store.end_episode(0, final) == Outcome.WIN
+    else:
+        final = facts[-1]._replace(total_floor=5)
+        store.truncate_episode(0, final, 0.0, next_pref_value=9.0)
+    assert [s.meta for s in store_output] == [meta, meta]
+    cut, last = store_output
+    assert cut.end == SegmentEnd.CUT and cut.pref_bootstrap == 3.0
+    assert last.end == (SegmentEnd.TERMINAL if terminate else SegmentEnd.TRUNCATED)
+    assert last.pref_bootstrap == (0.0 if terminate else 9.0)
+    np.testing.assert_array_equal(cut.rnd_obs, extract_rnd_obs(facts[1:3], 2))
+    np.testing.assert_array_equal(last.rnd_obs, extract_rnd_obs([facts[-1], final], 2))
+    np.testing.assert_array_equal(cut.rnd_valid, [True, True])
+    np.testing.assert_array_equal(last.rnd_valid, [True, not terminate])
+
+
+@pytest.mark.parametrize("macro_micro", [False, True])
+def test_agent57_stitched_gamma_matches_single_episode_rows(macro_micro):
+    rng = np.random.default_rng(57)
+    cfg = GAEConfig(stitch_segments=True, macro_micro=macro_micro)
+    segments, reference, gammas = [], [], []
+    for env, (length, gamma) in enumerate([(5, 0.97), (9, 0.999)]):
+        whole = make_segment(rng, length, SegmentEnd.TERMINAL, combat=macro_micro)
+        whole.meta = replace(whole.meta, env_id=env)
+        def fragment(start, end, boundary):
+            return replace(whole, start=start, end=boundary, rewards=whole.rewards[start:end],
+                           values=whole.values[start:end], actions=whole.actions[start:end],
+                           combat_id=whole.combat_id[start:end])
+
+        segments += [fragment(0, 3, SegmentEnd.CUT), fragment(3, length, SegmentEnd.TERMINAL)]
+        gammas += [gamma, gamma]
+        reference.append(gae([whole], replace(cfg, gamma=gamma, stitch_segments=False))[0])
+    np.testing.assert_allclose(gae(segments, cfg, gammas=gammas)[0], np.concatenate(reference), atol=1e-6)
+
+
+def test_agent57_host_truncation_requires_matching_explicit_bootstraps(R, rooms):
+    out = []
+    store = RolloutStore(out.append, rooms, rewards=RewardConfig(caps_as_failure=False))
+    store.begin_episode(0, (2,), a57_gamma=0.97)
+    first = frame_facts(obs_frame(Kind.MAP, 1, R["Map"], False, [50]))
+    last = frame_facts(terminal_frame(Result.LOSS, 1, R["Map"], [50], reason=TerminalReason.DECISION_CAP))
+    store.add_step(0, first, None, 0, 0.0, 0.0, 0, pref_value=0.25)
+    with pytest.raises(ValueError, match="both bootstrap values"):
+        store.end_episode(0, last, bootstrap_value=1.0)
+    assert store.end_episode(0, last, bootstrap_value=1.0, bootstrap_pref=2.0) == Outcome.TRUNCATED
+    assert out[0].pref_bootstrap == 2.0
+    np.testing.assert_array_equal(out[0].rnd_valid, [True])

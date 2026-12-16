@@ -55,6 +55,7 @@ from .proto import Frame
 from .schema import ResetFlag, reset_flags_for
 from .synth import FakeHost, FakeHostConfig
 from .tokenize import Tokenizer, TokenizerConfig
+from .agent57 import Agent57Config
 from .train import REPO, HostSection, TrainConfig, build, load_vocab, make_hosts, panel_seeds, select_device
 from .vocab import Catalog, Vocab, make_synthetic_catalog, make_synthetic_vocab
 
@@ -315,6 +316,9 @@ def load_policy_net(checkpoint: str | Path, *, device: str = "cuda", weights: Li
         require_localization_tables()
     net = SpireNet(tok.layout, model_config, catalog)
     net.load_state_dict(ck["ema" if weights == "ema" else "model"])
+    a57 = ck.get("config", {}).get("agent57")
+    if a57 and a57.get("enabled"):
+        extra = {**extra, "agent57": a57}
     return net.to(torch.device(device)).eval(), tok, int(ck["counters"]["version"]), extra
 
 
@@ -361,6 +365,7 @@ def evaluate(panel: Panel, policy: Policy, tokenizer: Tokenizer, hosts: Sequence
              override: Any = None,
              on_job: Callable[[int, EpisodeJob | None], None] | None = None,
              reset_flags: int | None = None,
+             agent57: Agent57Config | None = None,
              episode_extra: Callable[[Mapping[str, Any]], Mapping[str, Any] | None] | None = None
              ) -> tuple[EvalResult, Path]:
     """Play the panel up to ``round_budget_s`` or ``stop()`` (polled by the actor loop); ``on_decision`` is
@@ -415,7 +420,7 @@ def evaluate(panel: Panel, policy: Policy, tokenizer: Tokenizer, hosts: Sequence
     actor = Actor(hosts, policy, tokenizer, JobList(jobs) if on_job is None else _NoticeJobs(jobs, on_job),
                   ActorConfig(mode="eval", max_batch=max_batch, max_episode_decisions=max_episode_decisions,
                               reset_flags=flags),
-                  on_episode=on_episode, on_decision=on_decision, override=override)
+                  on_episode=on_episode, on_decision=on_decision, override=override, agent57=agent57)
     try:
         counters = actor.run(round_stopped)
     finally:
@@ -497,7 +502,7 @@ def eval_main(cfg_d: dict[str, Any], msg_q: Any, stop: Any, train_decisions: Any
         t_round = time.monotonic()
         try:
             res, path = evaluate(panel, policy, tok, hosts, tag=tag, stop=stop.is_set,
-                                 max_episode_decisions=ev.max_episode_decisions,
+                                 max_episode_decisions=ev.max_episode_decisions, agent57=cfg.ppo.agent57,
                                  round_budget_s=ev.round_budget_s,
                                  out_dir=Path(ev.results_dir) if ev.results_dir else RESULT_DIR,
                                  policy_info={"kind": "checkpoint", "checkpoint": str(ckpt), "version": version,
@@ -596,6 +601,7 @@ def main(argv: list[str] | None = None) -> int:
 
     panel = load_panel(a.panel)
     eval_reset_flags: int | None = None
+    agent57: Agent57Config | None = None
     if a.uniform:
         vocab = Vocab(make_synthetic_vocab())
         tok = Tokenizer(vocab)
@@ -606,6 +612,8 @@ def main(argv: list[str] | None = None) -> int:
         if a.checkpoint is None:
             ap.error("--checkpoint or --uniform is required")
         net, tok, version, extra = load_policy_net(a.checkpoint, device=a.device, weights=a.weights)
+        if "agent57" in extra:
+            agent57 = Agent57Config(**extra["agent57"])
         if a.mask_reward_relic_before_card is not None:
             tok.config = replace(tok.config, mask_reward_relic_before_card=(a.mask_reward_relic_before_card == "on"))
         ckpt_rf = extra.get("actor_reset_flags")
@@ -636,7 +644,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         res, path = evaluate(panel, policy, tok, hosts, tag=tag, policy_info=info, hosts_info=hinfo,
                              max_episode_decisions=a.max_episode_decisions, round_budget_s=a.round_budget_s,
-                             reset_flags=eval_reset_flags)
+                             reset_flags=eval_reset_flags, agent57=agent57)
     finally:
         for h in hosts:
             h.close()

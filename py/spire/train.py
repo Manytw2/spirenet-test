@@ -440,6 +440,7 @@ def load_config(path: str | Path, **overrides: Any) -> TrainConfig:
     check_practice(cfg)
     check_constructed(cfg)
     check_critic(cfg)
+    check_agent57(cfg)
     check_pipeline(cfg)
     check_dual(cfg)
     check_acting(cfg)
@@ -571,6 +572,22 @@ def check_pipeline(cfg: TrainConfig) -> None:
     assert cfg.learner.fast, "learner.pipeline_prepare refuses the slow path (learner.fast false)"
     assert cfg.learner.device != "cpu", "learner.pipeline_prepare refuses the slow path (learner.device cpu)"
     assert cfg.topology == "processes", f"learner.pipeline_prepare refuses topology {cfg.topology!r}"
+
+
+def check_agent57(cfg: TrainConfig) -> None:
+    ppo = cfg.ppo
+    if not ppo.agent57.enabled:
+        return
+    model = cfg.model.config()
+    if not model.pref_value_head or model.value_bins:
+        raise ValueError("Agent57 requires pref_value_head with a scalar external value head")
+    if (not cfg.learner.fast or not cfg.learner.device.startswith("cuda")
+            or ppo.critic is not None or model.critic is not None):
+        raise ValueError("Agent57 requires the CUDA fast path and does not support the critic tower")
+    if cfg.learner.pipeline_prepare or ppo.recompute_values or ppo.decoupled_clip_anchor:
+        raise ValueError("Agent57 requires serial RND preparation and stored rollout values")
+    if cfg.practice.enabled or cfg.constructed.enabled or cfg.hard_case.on:
+        raise ValueError("Agent57 requires full runs without practice or hard-case replay")
 
 
 def check_critic(cfg: TrainConfig) -> None:
@@ -1472,6 +1489,7 @@ def learner_main(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] | 
 def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] | SegmentRing, msg_q: Any,
                   stop: Any, resume: bool, backlog: Any, beat: Any, state: dict[str, Any]) -> None:
     cfg = build(TrainConfig, cfg_d)
+    check_agent57(cfg)
     check_pipeline(cfg)
     check_dual(cfg)
     check_acting(cfg)
@@ -1494,6 +1512,8 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
     tok = Tokenizer(vocab, cfg.tokenizer)
     torch.manual_seed(cfg.seed)
     device = select_device(ls.device)
+    if cfg.ppo.agent57.enabled and device.type != "cuda":
+        raise RuntimeError("Agent57 requires CUDA, but the selected learner device resolved to CPU")
     ppo = dataclasses.replace(cfg.ppo, micro_tokens=ls.micro_tokens) if ls.micro_tokens else cfg.ppo
     if ppo.exit_coef > 0.0 and ppo.exit_dir and not Path(ppo.exit_dir).is_absolute():
         ppo = dataclasses.replace(ppo, exit_dir=str(run_dir / ppo.exit_dir))
@@ -1917,6 +1937,9 @@ class Aggregator:
             if self.hard_case is not None:
                 self.hard_case.add_episode(rec.ep_source or "normal", rec.result, fork_floor=rec.fork_floor)
             self.episodes.write({"t": round(time.time(), 3), "actor": slot, **payload})
+            if rec.policy_id is not None:
+                self.metrics.emit("a57_episode", actor=slot, policy_id=rec.policy_id, lineup=rec.lineup,
+                                  floor=rec.floor, result=rec.result)
             t["episodes_ended"] += 1
             t["episode_decisions"] += rec.decisions
             if rec.decisions > LONG_EPISODE_DECISIONS:
@@ -2367,6 +2390,7 @@ def _learner_fields(m: dict[str, Any]) -> dict[str, Any]:
     keep = ("loss_pi", "loss_v", "loss_win", "loss_floors", "loss_hp", "loss_ent_bonus", "loss_uniform_ce",
             "behavior_kl_before_update", "behavior_importance_p99", "behavior_importance_max",
             "gae_cut_segments", "gae_joined_cuts",
+            "rnd_mse", "r_int_mean", "r_int_std", "r_int_clip_frac", "a57_int_ext_ratio",
             "entropy", "entropy_norm", "entropy_base", "entropy_base_norm",
             "entropy_by_kind", "approx_kl", "clipfrac", "clipfrac_epoch0", "ratio_dev", "ratio_dev_epoch0",
             "first_minibatch_kl", "kl_lr_scale_mean", "kl_lr_scale_min",

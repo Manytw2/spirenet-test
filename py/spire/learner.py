@@ -77,7 +77,7 @@ from . import rules as rules_mod
 from .rules import N_RULES_ACC, RulesConfig, teach_loss
 from .replica import Replica, normalize_replica_devices
 from .tokenize import CYCLE_BAN_SLOTS, Ent, SampleBlock, Tokenizer
-from .trainstep import C_ADV, C_HPM, C_POL, C_POTEPS, C_VALW, C_WINM, NF, NF_CRITIC, PF_COLS, MicroStepper, bucket_micros, critic_loss, ema_weight
+from .trainstep import C_HPM, C_POL, C_POTEPS, C_VALW, C_WINM, NF, NF_CRITIC, PF_COLS, MicroStepper, bucket_micros, critic_loss, ema_weight
 
 Batch = Mapping[str, Tensor]
 SizeFn = Callable[[Any], int]
@@ -263,6 +263,8 @@ class PPOConfig:
         check_temperature(self.combat_temperature, self.advice, self.taste.on, self.decoupled_clip_anchor)
         if isinstance(self.critic, Mapping):  # PPOConfig(**saved) of a checkpoint / config round trip
             object.__setattr__(self, "critic", CriticPPOConfig(**{**self.critic, "coef": tuple(self.critic["coef"])}))
+        if isinstance(self.agent57, Mapping):
+            object.__setattr__(self, "agent57", Agent57Config(**self.agent57))
         if isinstance(self.plans, Mapping):
             object.__setattr__(self, "plans", PlanConfig(**self.plans))
         assert not (self.taste.on and self.plans.commit_on), \
@@ -787,6 +789,7 @@ class Prepared:
     rloo: tuple[int, int, float] | None = None
     shaping_scale: float | None = None
     plan_teach_bonus: float = 0.0
+    rnd_mse: float = 0.0
 
     def __len__(self) -> int:
         return len(self.rb)
@@ -934,8 +937,9 @@ class Learner:
         self.opt = torch.optim.AdamW(groups, lr=cfg.lr, betas=cfg.betas, eps=cfg.adam_eps, fused=cuda)
         self.rnd: Any = None
         self.rnd_opt: Any = None
-        self._last_rnd_mse: float = 0.0
-        if cfg.agent57 is not None and cfg.agent57.enabled:
+        if cfg.agent57.enabled:
+            if cfg.critic is not None or getattr(getattr(self.model, "_orig_mod", self.model), "pref_value_head", None) is None:
+                raise ValueError("Agent57 requires pref_value_head and does not support the critic tower")
             from .agent57 import RNDModule
             self.rnd = RNDModule(hidden=cfg.agent57.rnd_hidden, out_dim=cfg.agent57.rnd_out).to(self.device)
             self.rnd_opt = torch.optim.Adam(self.rnd.predictor.parameters(), lr=cfg.agent57.rnd_lr)
@@ -1024,6 +1028,8 @@ class Learner:
                                         kick_acc=self._kick_acc, rules_coef=self._rules_coef_dev,
                                         rules_acc=self._rules_acc, critic_acc=self._critic_acc,
                                         ipw_value=self._ipw_value)
+        if cfg.agent57.enabled and self.device.type == "cuda" and self.stepper is None:
+            raise ValueError("Agent57 requires a CUDA fast-path learner")
         self.replica: Replica | None = None
         rdevs = normalize_replica_devices(replica_device)
         if rdevs:
@@ -1152,7 +1158,8 @@ class Learner:
         (notes/next/pipeline-spec.md): the sample block, the GAE batch at ``consume_version`` (the version the learner
         will have when :meth:`update_prepared` consumes it), the behaviour temperatures, the fast path's columns and
         buckets (the generic path's sizes), the critic's weight-free part. No CUDA call; no learner state is written
-        (it may run in a thread while the learner trains). ``recomputed``: :meth:`_recompute`'s output (update only)."""
+        (it may run in a thread while the learner trains), except with Agent57, which computes RND rewards and
+        updates normalization on the learner device. ``recomputed``: :meth:`_recompute`'s output (update only)."""
         t0 = time.perf_counter()
         cfg = self.cfg
         values = boot = reference = None
@@ -1173,14 +1180,32 @@ class Learner:
         blk = self._block(segments)
         int_rewards = None
         int_gamma = None
-        if self.rnd is not None and all(s.rnd_obs is not None for s in segments):
-            rnd_np = np.concatenate([s.rnd_obs for s in segments])  # type: ignore[misc]
-            rnd_t = torch.as_tensor(rnd_np, device=self.device, dtype=torch.float32)
-            r_int_t, self._last_rnd_mse = self.rnd.intrinsic_rewards(rnd_t, update_stats=True)
-            int_rewards = r_int_t.cpu().numpy()
-            int_gamma = float(cfg.agent57.gamma_int)
+        rnd_mse = 0.0
+        rnd_warmup = consume_version + self._updates_offset < cfg.agent57.rnd_warmup_updates
+        if self.rnd is not None:
+            for s in segments:
+                if (s.rnd_obs is None or s.pref_values is None or s.rnd_valid is None
+                        or s.meta.a57_gamma <= 0.0):
+                    raise RuntimeError("Agent57 rollout missing rnd_obs, pref_values, rnd_valid or discount metadata")
+                if (s.rnd_obs.shape != (len(s), self.rnd.obs_rms.mean.numel())
+                        or s.pref_values.shape != (len(s),) or s.rnd_valid.shape != (len(s),)
+                        or s.rnd_valid.dtype != np.bool_):
+                    raise RuntimeError("Agent57 rollout has invalid RND feature, value or mask shape/dtype")
+            if blk is None:
+                raise RuntimeError("Agent57 requires the fast path and SampleBlock rollouts")
+            valid = np.concatenate([s.rnd_valid for s in segments])
+            obs = np.concatenate([s.rnd_obs for s in segments])
+            rnd_t = torch.as_tensor(obs[valid], device=self.device, dtype=torch.float32)
+            r_int_t, rnd_mse = self.rnd.intrinsic_rewards(rnd_t)
+            int_rewards = np.zeros(len(valid), dtype=np.float32)
+            if not rnd_warmup:
+                int_rewards[valid] = r_int_t.cpu().numpy()
+            int_gamma = cfg.agent57.gamma_int
         rb = build_batch(segments, cfg.gae, consume_version, values, boot, with_samples=blk is None,
                          rewards=rewards, int_rewards=int_rewards, int_gamma=int_gamma)
+        if self.rnd is not None and rnd_warmup:
+            rb.a57_beta.fill(0.0)
+            rb.pref_active.fill(False)
         rloo = apply_rloo(rb, cfg.gae, self.rloo_alpha) if self.rloo_alpha > 0.0 else None
         crit = self._critic_prepare(rb, segments) if cfg.critic is not None else None
         temps, _, tempered = self._temps(rb)
@@ -1193,7 +1218,7 @@ class Learner:
         else:
             sizes = self._sizes(rb.samples)
         return Prepared(segments, consume_version, rb, blk, temps, tempered, reference, cols, buckets, sizes, crit,
-                        time.perf_counter() - t0, rloo, shaping_scale, plan_bonus)
+                        time.perf_counter() - t0, rloo, shaping_scale, plan_bonus, rnd_mse)
 
     def update_prepared(self, prepared: Prepared) -> dict[str, Any]:
         """The PPO iteration of a :meth:`prepare` d batch: the staleness asserts against the learner's version, the
@@ -1255,17 +1280,7 @@ class Learner:
             pf, pi, masks = (self._columns(rb, reference, plan_bonus=actual_pb, blk=blk)
                              if crit_stats is not None and self._beta > 0.0 else prepared.cols)
             if crit_stats is None and self._plan_teach and prepared.plan_teach_bonus != actual_pb:
-                adv = self._policy_advantages(rb, actual_pb)
-                pol_base = masks["pol"]
-                adv = _normalize_advantages(
-                    adv, pol_base, rb.characters,
-                    adv_norm=cfg.adv_norm,
-                    by_lineup=cfg.adv_norm_by_lineup,
-                    balance_loss=cfg.balance_lineup_loss,
-                )
-                pf = pf.copy()
-                self._add_combat_hp_advantage(adv, rb, pol_base)
-                pf[:, C_ADV] = adv
+                pf, pi, masks = self._columns(rb, reference, plan_bonus=actual_pb, blk=blk)
             if pol_keep is not None:
                 pol_eff = masks["pol"] & pol_keep
                 pf = pf.copy()
@@ -1294,8 +1309,10 @@ class Learner:
                     else None
                 )
                 orig_net.popart_update(ret_m, ret_p)
-            if self.rnd is not None and self.rnd_opt is not None and rb.rnd_obs is not None:
-                rnd_t = torch.as_tensor(rb.rnd_obs, device=self.device, dtype=torch.float32)
+            if (self.rnd is not None and rb.rnd_valid.any()
+                    and self.updates >= cfg.agent57.rnd_warmup_updates
+                    and cfg.agent57.rnd_update_proportion > 0.0):
+                rnd_t = torch.as_tensor(rb.rnd_obs[rb.rnd_valid], device=self.device, dtype=torch.float32)
                 self.rnd_opt.zero_grad(set_to_none=True)
                 rnd_loss = self.rnd.loss(rnd_t, update_proportion=cfg.agent57.rnd_update_proportion)
                 rnd_loss.backward()
@@ -1427,6 +1444,13 @@ class Learner:
         ahead_gate = getattr(self.model, "ahead_gate", None)
         if ahead_gate is not None:  # the route summary's gate (notes/inputs2/contract.md 2.4): 0 at birth / migration
             metrics["ahead_gate"] = float(ahead_gate.detach().float().cpu())
+        if rb.pref_rewards is not None and rb.rnd_valid is not None:
+            bonus = rb.pref_rewards[rb.rnd_valid]
+            _, ratio = self._fused_advantages(rb, actual_pb)
+            metrics.update(rnd_mse=prepared.rnd_mse, a57_int_ext_ratio=ratio,
+                           r_int_mean=float(bonus.mean()) if bonus.size else 0.0,
+                           r_int_std=float(bonus.std()) if bonus.size else 0.0,
+                           r_int_clip_frac=float((bonus >= 5.0).mean()) if bonus.size else 0.0)
         metrics["fast_path"] = blk is not None
         if blk is not None and self.stepper is not None:
             metrics["stepper"] = self.stepper.stats()
@@ -1748,6 +1772,30 @@ class Learner:
                 )
                 adv[mask] += cfg.combat_hp_loss_adv_coef * hp_adv
 
+    def _fused_advantages(self, rb: RolloutBatch, plan_bonus: float) -> tuple[np.ndarray, float]:
+        cfg = self.cfg
+        pol = rb.n_legal > 1
+        adv = _normalize_advantages(
+            self._policy_advantages(rb, plan_bonus), pol, rb.characters,
+            adv_norm=cfg.adv_norm, by_lineup=cfg.adv_norm_by_lineup, balance_loss=False,
+        )
+        ratio = 0.0
+        if rb.pref_advantages is not None and rb.a57_beta is not None:
+            beta_mask = pol & (rb.a57_beta > 0.0)
+            if beta_mask.any():
+                intrinsic = _normalize_advantages(
+                    rb.pref_advantages, beta_mask, rb.characters,
+                    adv_norm=True, by_lineup=cfg.adv_norm_by_lineup, balance_loss=False,
+                )
+                mixed = rb.a57_beta[beta_mask] * intrinsic[beta_mask]
+                ratio = float(np.sqrt(np.sum(mixed.astype(np.float64) ** 2)
+                                      / max(np.sum(adv[pol].astype(np.float64) ** 2), 1e-16)))
+                adv = adv.copy()
+                adv[beta_mask] += mixed
+        if cfg.balance_lineup_loss:
+            adv = _normalize_advantages(adv, pol, rb.characters, adv_norm=False, by_lineup=False, balance_loss=True)
+        return adv, ratio
+
     def _columns(self, rb: RolloutBatch, reference: np.ndarray | None = None, *, plan_bonus: float = 0.0,
                  blk: SampleBlock | None = None) -> tuple[np.ndarray, np.ndarray, dict[str, np.ndarray]]:
         """Per-sample training columns (:data:`spire.trainstep.PF_COLS`, float32; action and kind, int64) and
@@ -1755,24 +1803,8 @@ class Learner:
         (:meth:`prepare`)."""
         cfg = self.cfg
         temps, combat, _ = self._temps(rb)
-        adv = self._policy_advantages(rb, plan_bonus)
         pol = rb.n_legal > 1
-        adv = _normalize_advantages(
-            adv, pol, rb.characters,
-            adv_norm=cfg.adv_norm,
-            by_lineup=cfg.adv_norm_by_lineup,
-            balance_loss=cfg.balance_lineup_loss,
-        )
-        if rb.pref_advantages is not None and rb.a57_beta is not None:
-            beta_mask = pol & (rb.a57_beta > 0.0)
-            if beta_mask.any():
-                adv_p = _normalize_advantages(
-                    rb.pref_advantages, beta_mask, rb.characters,
-                    adv_norm=True,
-                    by_lineup=cfg.adv_norm_by_lineup,
-                    balance_loss=cfg.balance_lineup_loss,
-                )
-                adv = adv + (rb.a57_beta * adv_p).astype(np.float32)
+        adv, _ = self._fused_advantages(rb, plan_bonus)
         self._add_combat_hp_advantage(adv, rb, pol)
         n = len(rb)
         pf = np.empty((n, NF if cfg.critic is None else NF_CRITIC), np.float32)
@@ -2744,6 +2776,7 @@ class Learner:
                 "released_at": self._plan_teach_released_at,
             }
         return {
+            **({"rnd": self.rnd.state_dict(), "rnd_opt": self.rnd_opt.state_dict()} if self.rnd is not None else {}),
             "format": 1, "config": self.cfg.to_dict(),
             "model": self.model.state_dict(), "ema": self.ema.state_dict(), "optimizer": self.opt.state_dict(),
             "counters": counters,
@@ -2798,6 +2831,8 @@ class Learner:
         ck = torch.load(Path(path), map_location="cpu", weights_only=True)
         if ck.get("format") != 1:
             raise ValueError(f"{path}: unknown checkpoint format {ck.get('format')}")
+        if self.cfg.agent57.enabled and ("rnd" not in ck or "rnd_opt" not in ck):
+            raise RuntimeError(f"{path}: incompatible Agent57 checkpoint (missing rnd or rnd_opt state)")
         # Missing optional fields in an older checkpoint mean their declared defaults.
         # Reconstructing the configs also rejects unknown fields instead of ignoring them.
         saved = dict(ck["config"])
@@ -3019,6 +3054,9 @@ class Learner:
                 "param_groups": [{**g, "fused": cuda_opt} for g in optimizer_state["param_groups"]],
             }
         self.opt.load_state_dict(optimizer_state)
+        if self.rnd is not None:
+            self.rnd.load_state_dict(ck["rnd"])
+            self.rnd_opt.load_state_dict(ck["rnd_opt"])
         c = ck["counters"]
         self.version, self.updates, self.samples_seen = int(c["version"]), int(c["updates"]), int(c["samples_seen"])
         self._updates_offset = self.updates - self.version

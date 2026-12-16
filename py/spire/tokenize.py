@@ -1848,6 +1848,8 @@ class Tokenizer:
         g0 = row0
         Y = GL[:, prog[int(Ent.GLOBAL)]]
         Y[:, self._d_kind_sub] = GL[:, _G_KIND] * 16 + np.clip(GL[:, _G_SUB], 0, 15)
+        # The actor supplies these slots. The gather placeholders otherwise copy GLOBAL[KIND].
+        Y[:, [self.a57_gamma_slot, self.a57_beta_slot]] = 0
         put(g0, Y, self._k[int(Ent.GLOBAL)])
         Y = GL[:, prog[int(Ent.DECISION)]]
         cat, sid = GL[:, _G_PCAT], GL[:, _G_PSID]

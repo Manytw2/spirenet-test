@@ -136,6 +136,10 @@ def encode_segment(seg: Segment) -> tuple[bytes, list[np.ndarray]]:
     if seg.combat_hp_loss is not None and seg.combat_hp_loss_room is not None:
         for name in _COMBAT_HP_ARRAYS:
             arrays[name] = np.ascontiguousarray(getattr(seg, name))
+    for name in ("pref_values", "rnd_obs", "rnd_valid"):
+        value = getattr(seg, name)
+        if value is not None:
+            arrays[name] = np.ascontiguousarray(value)
     m = seg.meta
     manifest = []
     off = 0
@@ -148,6 +152,8 @@ def encode_segment(seg: Segment) -> tuple[bytes, list[np.ndarray]]:
     head = {"meta": meta,
             "start": seg.start, "end": int(seg.end), "boot_value": seg.bootstrap_value, "has_boot": has_boot,
             "t": [seg.t_first, seg.t_last], "arrays": manifest}
+    if m.a57_gamma > 0.0 or seg.pref_values is not None:
+        head["agent57"] = [m.policy_id, m.a57_gamma, m.a57_beta, seg.pref_bootstrap]
     hj = json.dumps(head, separators=(",", ":")).encode()
     header = _U32.pack(len(hj)) + hj
     header += b"\0" * (_pad(len(header)) - len(header))
@@ -216,7 +222,11 @@ def decode_segment(blob: bytes | bytearray | memoryview) -> Segment:
     env_id, uid, chars, asc, seed_id = meta_fields[:5]
     fork_group = int(meta_fields[5]) if len(meta_fields) > 5 else 0
     fork_start = int(meta_fields[6]) if len(meta_fields) > 6 else 0
-    seg = Segment(meta=EpisodeMeta(env_id, uid, tuple(chars), asc, seed_id, fork_group, fork_start),
+    policy_id, gamma, beta, pref_boot = head.get("agent57", (0, 0.0, 0.0, 0.0))
+    seg = Segment(meta=EpisodeMeta(env_id, uid, tuple(chars), asc, seed_id, fork_group, fork_start,
+                                   policy_id, gamma, beta),
+                  pref_values=arr.get("pref_values"), pref_bootstrap=pref_boot,
+                  rnd_obs=arr.get("rnd_obs"), rnd_valid=arr.get("rnd_valid"),
                   start=head["start"], samples=samples,
                   actions=arr["actions"], logp=arr["logp"], values=arr["values"], kinds=arr["kinds"],
                   n_legal=arr["n_legal"], policy_version=arr["policy_version"], end=SegmentEnd(head["end"]),

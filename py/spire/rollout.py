@@ -148,6 +148,7 @@ class Segment:
     pref_values: F32 | None = None
     pref_bootstrap: float = 0.0
     rnd_obs: F32 | None = None
+    rnd_valid: NDArray[np.bool_] | None = None
     combat_hp_loss: F32 | None = None
     combat_hp_loss_room: NDArray[np.int32] | None = None
 
@@ -670,7 +671,8 @@ class RolloutStore:
         return True
 
     def end_episode(self, env_id: int, terminal: Facts, *, bootstrap_value: float | None = None,
-                    bootstrap_sample: Any = None, bootstrap_c: NDArray[np.float32] | None = None) -> Outcome:
+                    bootstrap_sample: Any = None, bootstrap_c: NDArray[np.float32] | None = None,
+                    bootstrap_pref: float | None = None) -> Outcome:
         """Close the episode with its TERMINAL frame; releases (WIN / LOSS / TRUNCATED) or drops
         (ABORTED / overflow).
 
@@ -680,6 +682,7 @@ class RolloutStore:
         of the last decision (V(s_{T-1}) for V(s_T): the actor does not run the policy on TERMINAL
         frames; a one-step approximation on rare episodes); win / floors targets are masked. A critic store
         bootstraps the tower the same way: ``bootstrap_c`` with ``bootstrap_value``, else the last decision's values.
+        An intrinsic value stream uses ``bootstrap_pref`` for an explicit bootstrap, or the same last-decision fallback.
         """
         assert bootstrap_c is None or (self.critic and bootstrap_value is not None), \
             "bootstrap_c comes with bootstrap_value, in a critic store"
@@ -709,11 +712,13 @@ class RolloutStore:
             return targets.outcome
         if targets.outcome == Outcome.TRUNCATED:
             op = tr.open
+            if op.pref_values and (bootstrap_value is None) != (bootstrap_pref is None):
+                raise ValueError("host truncation requires both bootstrap values from the same frame")
             if bootstrap_value is None:  # V(s_{T-1}) and its sample stand in for V(s_T)
                 bootstrap_value, bootstrap_sample = op.values[-1], op.samples[-1]
                 if self.critic:
                     bootstrap_c = op.values_c[-1]
-            pref_boot = op.pref_values[-1] if op.pref_values else 0.0
+            pref_boot = bootstrap_pref if bootstrap_pref is not None else (op.pref_values[-1] if op.pref_values else 0.0)
             seg = op.seal(tr.meta, SegmentEnd.TRUNCATED, bootstrap_value,
                           bootstrap_sample if self.cfg.keep_bootstrap_sample else None, self.advice, self.judged, self.taste, self.beh_temp,
                           critic=self.critic, boot_c=bootstrap_c, beh_max_prob=self.beh_max_prob,
@@ -723,7 +728,7 @@ class RolloutStore:
                                critic=self.critic, beh_max_prob=self.beh_max_prob)
         tr.pending.append(seg)
         censored = tr.released - tr.base  # before this release: the force-released steps (a child's prefix excluded)
-        self._release(tr, targets, len(tr.pending))
+        self._release(tr, targets, len(tr.pending), terminal)
         del self._tracks[env_id]
         if self.barrier is not None and tr.meta.fork_group > 0:
             self.barrier.member_done(tr.meta.fork_group)
@@ -740,7 +745,8 @@ class RolloutStore:
         return targets.outcome
 
     def truncate_episode(self, env_id: int, next_facts: Facts, next_value: float, next_sample: Any = None,
-                         next_values_c: NDArray[np.float32] | None = None) -> None:
+                         next_values_c: NDArray[np.float32] | None = None, *,
+                         next_pref_value: float | None = None) -> None:
         """Stop the episode without a terminal state at the not-yet-acted frame ``next_facts``
         (value ``next_value``; a critic store: the tower's values ``next_values_c`` too): every step is released,
         the last segment bootstraps."""
@@ -752,12 +758,14 @@ class RolloutStore:
             self._drop(env_id, "overflow")
             return
         if tr.n_steps > tr.base:
+            if tr.open.pref_values and next_pref_value is None:
+                raise ValueError("truncate_episode requires the next intrinsic value")
             targets = episode_targets([*tr.facts, next_facts], self.rooms, self.reward_cfg)
             tr.pending.append(tr.open.seal(tr.meta, SegmentEnd.TRUNCATED, next_value,
                                            next_sample if self.cfg.keep_bootstrap_sample else None, self.advice, self.judged, self.taste, self.beh_temp,
                                            critic=self.critic, boot_c=next_values_c,
-                                           beh_max_prob=self.beh_max_prob))
-            self._release(tr, targets, len(tr.pending))
+                                           beh_max_prob=self.beh_max_prob, pref_boot=next_pref_value or 0.0))
+            self._release(tr, targets, len(tr.pending), next_facts)
         del self._tracks[env_id]
         if self.barrier is not None and tr.meta.fork_group > 0:
             self.barrier.member_done(tr.meta.fork_group)
@@ -792,14 +800,22 @@ class RolloutStore:
         if tr.released > tr.base:
             tr.stats.aborted_after_release += 1
 
-    def _release(self, tr: _Track, targets: EpisodeTargets, n_segments: int) -> None:
+    def _release(self, tr: _Track, targets: EpisodeTargets, n_segments: int, next_facts: Facts | None = None) -> None:
         assert not tr.scout, "a scout's segments are never shipped"
         from .agent57 import extract_rnd_obs
         char0 = tr.meta.characters[0] if tr.meta.characters else 0
         for seg in tr.pending[:n_segments]:
             seg._fill(targets, record_prog=self.record_prog)
             if seg.pref_values is not None:
-                seg.rnd_obs = extract_rnd_obs(tr.facts[seg.start:seg.start + len(seg)], char0)
+                stop = seg.start + len(seg) + 1
+                successors = tr.facts[seg.start + 1:stop]
+                if stop > len(tr.facts):
+                    assert next_facts is not None and stop == len(tr.facts) + 1
+                    successors.append(next_facts)
+                seg.rnd_obs = extract_rnd_obs(successors, char0)
+                seg.rnd_valid = np.ones(len(seg), dtype=np.bool_)
+                if seg.end == SegmentEnd.TERMINAL:
+                    seg.rnd_valid[-1] = False
             if tr.fight_only:  # spec 2.3 (b): the run's outcome is known to a fight-only child only when it dies
                 seg.win = np.zeros(len(seg), np.float32)
                 seg.win_mask = np.zeros(len(seg), bool)
@@ -893,7 +909,7 @@ def _gae64(segments: Sequence[Segment], cfg: GAEConfig, values: Floats | None, b
            rewards: Floats | None, gammas: Floats | None = None) -> tuple[F64, F64]:
     """Flat float64 advantages and the float64 values they are relative to (one column)."""
     if cfg.stitch_segments:
-        return _gae_stitched(segments, cfg, values, bootstrap, rewards)
+        return _gae_stitched(segments, cfg, values, bootstrap, rewards, gammas)
     p = _pad(segments, values, bootstrap, rewards)
     g_arr = np.asarray(gammas, dtype=np.float64) if gammas is not None else None
     adv = _gae_macro_micro(p, cfg, g_arr) if cfg.macro_micro else _gae_standard(p, g_arr if g_arr is not None else cfg.gamma, cfg.lam)
@@ -933,7 +949,8 @@ def stitch_joins(segments: Sequence[Segment]) -> NDArray[np.bool_]:
 
 
 def _gae_stitched(segments: Sequence[Segment], cfg: GAEConfig, values: Floats | None,
-                  bootstrap: Floats | None, rewards: Floats | None = None) -> tuple[F64, F64]:
+                  bootstrap: Floats | None, rewards: Floats | None = None,
+                  gammas: Floats | None = None) -> tuple[F64, F64]:
     """Carry traces over storage cuts, stopping at missing fragments or episode boundaries.
 
     Segments arrive in release order. Only adjacent fragments with matching episode metadata,
@@ -965,8 +982,9 @@ def _gae_stitched(segments: Sequence[Segment], cfg: GAEConfig, values: Floats | 
     adv = np.zeros(n, np.float64)
     a_mu = s_acc = dist = hv = ha = next_v = 0.0
     have_macro = False
-    g = cfg.gamma
+    step_gammas = np.repeat(np.asarray(gammas, dtype=np.float64), lengths) if gammas is not None else None
     for t in range(n - 1, -1, -1):
+        g = cfg.gamma if step_gammas is None else step_gammas[t]
         if t in boundary:
             a_mu = s_acc = dist = ha = 0.0
             have_macro = False
@@ -1109,6 +1127,7 @@ class RolloutBatch:
     pref_active: NDArray[np.bool_] | None = None
     a57_beta: F32 | None = None
     rnd_obs: F32 | None = None
+    rnd_valid: NDArray[np.bool_] | None = None
 
     def __len__(self) -> int:
         return len(self.actions)
@@ -1178,6 +1197,8 @@ def build_batch(segments: Sequence[Segment], gae_cfg: GAEConfig, current_version
         pref_cols = dict(pref_values=p_vals, pref_rewards=p_rews, pref_advantages=p_adv, pref_returns=p_ret)
     if all(s.rnd_obs is not None for s in segments):
         pref_cols["rnd_obs"] = _cat(segments, "rnd_obs")
+    if all(s.rnd_valid is not None for s in segments):
+        pref_cols["rnd_valid"] = _cat(segments, "rnd_valid")
     lens = np.fromiter((len(s) for s in segments), np.int64, len(segments))
 
     def per_seg(fn: Callable[[Segment], int], dtype: type) -> NDArray[Any]:

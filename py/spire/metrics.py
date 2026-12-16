@@ -292,6 +292,7 @@ class EpisodeRecord:
     # Only "normal" episodes enter OutcomeTracker so true fresh-seed win rate stays completely uncontaminated.
     ep_source: str = ""
     fork_floor: int = -1
+    policy_id: int | None = None
 
     def __post_init__(self) -> None:
         names = [name.strip() for name in self.lineup.split("+")]
@@ -304,6 +305,8 @@ class EpisodeRecord:
 
     def as_dict(self) -> dict[str, Any]:
         d = asdict(self)
+        if self.policy_id is None:
+            del d["policy_id"]
         if not self.max_pile_all and not self.max_pile_no_exhaust:
             del d["max_pile_all"], d["max_pile_no_exhaust"]
         if not self.removal:  # removal rule off: the record of the tree without the rule
