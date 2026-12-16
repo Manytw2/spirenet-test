@@ -142,6 +142,10 @@ class Segment:
     rewards_c: F32 | None = None
     # p12: floor + elite + boss portion of rewards per step (filled at release iff shaping fade is active; else None)
     rewards_prog: F32 | None = None
+    # PopArt dual-stream MORL: separate preference value/reward stream
+    pref_values: F32 | None = None
+    pref_bootstrap: float = 0.0
+    pref_rewards: F32 | None = None
 
     def __len__(self) -> int:
         return len(self.actions)
@@ -165,6 +169,8 @@ class Segment:
     def _fill(self, t: EpisodeTargets, *, record_prog: bool = False) -> None:
         sl = slice(self.start, self.start + len(self))
         self.rewards = t.rewards[sl].copy()
+        if t.pref_rewards is not None:
+            self.pref_rewards = t.pref_rewards[sl].copy()
         self.combat_id = t.combat_id[sl].copy()
         self.hp_post = np.nan_to_num(t.hp_post[sl], nan=0.0)
         self.hp_mask = t.hp_mask[sl].copy()
@@ -360,13 +366,15 @@ class _Open:
         self.beh_max_prob: list[float] = []
         self.values_c: list[NDArray[np.float32]] = []
         self.crit: list[NDArray[np.int16]] = []
+        self.pref_values: list[float] = []
 
     def __len__(self) -> int:
         return len(self.actions)
 
     def seal(self, meta: EpisodeMeta, end: SegmentEnd, boot_value: float, boot_sample: Any, advice: bool,
              judged: bool, taste: bool, beh_temp: bool, *, critic: bool = False,
-             boot_c: NDArray[np.float32] | None = None, beh_max_prob: bool = False) -> Segment:
+             boot_c: NDArray[np.float32] | None = None, beh_max_prob: bool = False,
+             pref_boot: float = 0.0) -> Segment:
         """``critic``: the segment carries the critic record; ``boot_c`` = the tower's values of s_T (None: zeros, a
         TERMINAL segment)."""
         samples: Sequence[Any] = self.samples
@@ -396,6 +404,8 @@ class _Open:
             t_add=np.asarray(self.t_add, np.float32) if taste else None,
             beh_temp=np.asarray(self.beh_temp, np.float32) if beh_temp else None,
             beh_max_prob=np.asarray(self.beh_max_prob, np.float32) if beh_max_prob else None,
+            pref_values=np.asarray(self.pref_values, np.float32) if self.pref_values else None,
+            pref_bootstrap=float(pref_boot),
         )
 
 
@@ -570,7 +580,8 @@ class RolloutStore:
                  policy_version: int, advice: tuple[int, float] | None = None,
                  judged: tuple[int, int] | None = None, *, taste: tuple[float, float] | None = None,
                  beh_temp: float | None = None, beh_max_prob: float | None = None,
-                 critic: tuple[NDArray[np.float32], NDArray[np.int16]] | None = None) -> bool:
+                 critic: tuple[NDArray[np.float32], NDArray[np.int16]] | None = None,
+                 pref_value: float | None = None) -> bool:
         """Record the decision taken at a frame (``advice`` / ``judged``: its advice / habit-rule record, exactly when
         the store records them; ``critic``: the tower's values (3,) and the CRIT row (2 + K,) of the frame, exactly
         when the store records them). Returns False if the episode was dropped instead (the frame carries the
@@ -598,7 +609,8 @@ class RolloutStore:
             tr.pending.append(op.seal(tr.meta, SegmentEnd.CUT, value, sample if cfg.keep_bootstrap_sample else None,
                                       self.advice, self.judged, self.taste, self.beh_temp, critic=self.critic,
                                       boot_c=None if critic is None else critic[0],
-                                      beh_max_prob=self.beh_max_prob))
+                                      beh_max_prob=self.beh_max_prob,
+                                      pref_boot=float(pref_value) if pref_value is not None else 0.0))
             tr.open = op = _Open(tr.n_steps)
         now = _time()
         if not op.actions:
@@ -627,6 +639,8 @@ class RolloutStore:
         if critic is not None:
             op.values_c.append(critic[0])
             op.crit.append(critic[1])
+        if pref_value is not None:
+            op.pref_values.append(float(pref_value))
         tr.facts.append(facts)
         tr.n_steps += 1
         tr.stats.steps_added += 1
@@ -694,9 +708,11 @@ class RolloutStore:
                 bootstrap_value, bootstrap_sample = op.values[-1], op.samples[-1]
                 if self.critic:
                     bootstrap_c = op.values_c[-1]
+            pref_boot = op.pref_values[-1] if op.pref_values else 0.0
             seg = op.seal(tr.meta, SegmentEnd.TRUNCATED, bootstrap_value,
                           bootstrap_sample if self.cfg.keep_bootstrap_sample else None, self.advice, self.judged, self.taste, self.beh_temp,
-                          critic=self.critic, boot_c=bootstrap_c, beh_max_prob=self.beh_max_prob)
+                          critic=self.critic, boot_c=bootstrap_c, beh_max_prob=self.beh_max_prob,
+                          pref_boot=pref_boot)
         else:
             seg = tr.open.seal(tr.meta, SegmentEnd.TERMINAL, 0.0, None, self.advice, self.judged, self.taste, self.beh_temp,
                                critic=self.critic, beh_max_prob=self.beh_max_prob)
@@ -1072,6 +1088,12 @@ class RolloutBatch:
     combat_id: NDArray[np.int32] = field(default_factory=lambda: np.zeros(0, np.int32))
     fork_group: NDArray[np.int64] = field(default_factory=lambda: np.zeros(0, np.int64))
     fork_step: NDArray[np.int64] = field(default_factory=lambda: np.zeros(0, np.int64))
+    # PopArt dual-stream MORL
+    pref_values: F32 | None = None
+    pref_rewards: F32 | None = None
+    pref_advantages: F32 | None = None
+    pref_returns: F32 | None = None
+    pref_active: NDArray[np.bool_] | None = None
 
     def __len__(self) -> int:
         return len(self.actions)
@@ -1113,6 +1135,13 @@ def build_batch(segments: Sequence[Segment], gae_cfg: GAEConfig, current_version
                          rewards_c=_cat(segments, "rewards_c"), adv_c=a4[:, 1:], ret_c=a4[:, 1:] + v4[:, 1:])
     else:
         adv, ret = gae(segments, gae_cfg, values, bootstrap, rewards)
+    pref_cols: dict[str, Any] = {}
+    if segments[0].pref_values is not None and segments[0].pref_rewards is not None:
+        p_vals = _cat(segments, "pref_values")
+        p_rews = _cat(segments, "pref_rewards")
+        p_boot = np.fromiter((s.pref_bootstrap for s in segments), np.float64, len(segments))
+        p_adv, p_ret = gae(segments, gae_cfg, p_vals, p_boot, p_rews)
+        pref_cols = dict(pref_values=p_vals, pref_rewards=p_rews, pref_advantages=p_adv, pref_returns=p_ret)
     lens = np.fromiter((len(s) for s in segments), np.int64, len(segments))
 
     def per_seg(fn: Callable[[Segment], int], dtype: type) -> NDArray[Any]:
@@ -1172,6 +1201,8 @@ def build_batch(segments: Sequence[Segment], gae_cfg: GAEConfig, current_version
         combat_id=combat_id,
         fork_group=fork_group,
         fork_step=fork_step,
+        pref_active=per_seg(lambda s: s.meta.pref_id > 0, np.bool_) if pref_cols else None,
+        **pref_cols,
         **crit_cols,
     )
 

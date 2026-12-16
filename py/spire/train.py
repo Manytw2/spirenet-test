@@ -163,6 +163,7 @@ class ModelSection:
     fool_mech: bool = False  # zero-init pure-Python Fool mechanism completion module (False = off)
     crystal_mech: bool = False  # zero-init pure-Python Crystal Sphere geometric mechanism module (False = off)
     class_deck_mech: bool = False  # zero-init pure-Python Class & Deck mechanism module (False = off)
+    pref_value_head: bool = False  # PopArt dual-head Vector Critic (V_main + V_pref) for MORL
 
     def config(self) -> ModelConfig:
         config = self.override if self.override is not None else PRESETS[self.preset]
@@ -176,6 +177,7 @@ class ModelSection:
         config = dataclasses.replace(config, fool_mech=True) if self.fool_mech else config
         config = dataclasses.replace(config, crystal_mech=True) if self.crystal_mech else config
         config = dataclasses.replace(config, class_deck_mech=True) if self.class_deck_mech else config
+        config = dataclasses.replace(config, pref_value_head=True) if self.pref_value_head else config
         assert self.critic is None or config.critic is None, "model.critic and model.override.critic: set one"
         config = dataclasses.replace(config, critic=self.critic) if self.critic is not None else config
         if self.value_bins != 0:

@@ -481,6 +481,7 @@ class PolicyOut:
     pwin_logit: np.ndarray | None = None  # (n,) float32 (when TorchPolicy(include_pwin=True))
     pot_active: np.ndarray | None = None  # (n,) bool rows where combat potion exploration fired
     max_prob: np.ndarray | None = None  # (n,) float32 max_a pi_beh(a|s) (state_only confident filter)
+    pref_values: np.ndarray | None = None  # (n,) float32 PopArt V_pref(s) when pref_value_head=True
 
 
 class Policy(Protocol):
@@ -609,9 +610,10 @@ class TorchPolicy:
             "a critic policy: a network with model.critic, not the kickstart teacher"
         self.critic = critic
         self.include_pwin = include_pwin
+        self.include_pref_value = getattr(getattr(net, "_orig_mod", net), "pref_value_head", None) is not None
         self.draw_k = net.critic.cfg.draw_k if critic and net.critic is not None else 0
         self.random_ban_input = bool(getattr(getattr(net, "config", None), "random_ban_input", False))
-        self._n_out = 1 + (_N_VC if critic else 0) + (1 if include_pwin else 0)  # columns after logits: value (| vc) (| pwin)
+        self._n_out = 1 + (_N_VC if critic else 0) + (1 if include_pwin else 0) + (1 if self.include_pref_value else 0)  # columns after logits: value (| vc) (| pwin) (| pref_value)
         self.frozen = frozen
         if temperature <= 0:
             raise ValueError("temperature must be > 0 (use mode='greedy')")
@@ -815,6 +817,8 @@ class TorchPolicy:
                 lv_t.append(out["vc"].float())
             if self.include_pwin:
                 lv_t.append(out["pwin_logit"].float()[:, None])
+            if self.include_pref_value:
+                lv_t.append(out["pref_value"].float()[:, None])
             host.copy_(torch.cat(lv_t, 1), non_blocking=True)
             ev = torch.cuda.Event()
             ev.record()
@@ -846,6 +850,8 @@ class TorchPolicy:
                 cols.append(o["vc"].float())
             if self.include_pwin:
                 cols.append(o["pwin_logit"].float()[:, None])
+            if self.include_pref_value:
+                cols.append(o["pref_value"].float()[:, None])
             return torch.cat(cols, 1).cpu().numpy()
 
     def launch_encoded(self, enc: EncodedBatch, lo: int, hi: int, n_actions: np.ndarray,
@@ -946,7 +952,8 @@ class TorchPolicy:
                         t_wait, lv[:, :na].copy(), logp_all, temps, handle.combat,
                         lv[:, na + 1 : vc_end].copy() if self.critic else None,
                         lv[:, vc_end].copy() if self.include_pwin else None,
-                        pot_active, max_prob)
+                        pot_active, max_prob,
+                        lv[:, -1].copy() if self.include_pref_value else None)
         if handle.staging is not None and handle.shape is not None:
             free = self._staging.get(handle.shape)
             if free is not None:
@@ -2325,6 +2332,9 @@ class Actor:
                 assert out.values_c is not None and b.crit is not None, "a critic store needs the tower's values"
                 for k, i in enumerate(live):
                     extra[k]["critic"] = (out.values_c[i - lo], b.crit[i])
+            if out.pref_values is not None:
+                for k, x in enumerate((out.pref_values if sel is None else out.pref_values[sel]).tolist()):
+                    extra[k]["pref_value"] = x
             for k, i in enumerate(live):
                 cycle = envs[i].cycle
                 stored_facts = facts[i] if cycle is None else \

@@ -53,14 +53,16 @@ if TYPE_CHECKING:
     from .learner import PPOConfig, _Accum
 
 PF_COLS = ("logp_b", "adv", "ret", "v_old", "pol", "ent_coef", "log_legal", "win", "win_mask", "floors", "hp",
-           "hp_mask", "valid", "logp_ref", "t_keep", "t_add", "beh_temp", "combat", "pot_eps", "val_w")
+           "hp_mask", "valid", "logp_ref", "t_keep", "t_add", "beh_temp", "combat", "pot_eps", "val_w",
+           "pref_ret", "pref_mask")
 """Per-sample float32 training columns of a micro-batch (``valid`` = 1 for real samples, 0 for padding;
 ``t_keep`` / ``t_add``: the :mod:`spire.taste` terms, read only when taste is on; ``beh_temp`` / ``combat``: the
 :mod:`spire.temperature` behaviour temperature of the step (read only in a tempered iteration) and its combat flag;
 ``pot_eps``: combat potion exploration weight, read only when ``cfg.potion_exploration > 0``;
-``val_w``: per-row value-loss IPW weight, read only when ``ipw_value`` is True)."""
+``val_w``: per-row value-loss IPW weight, read only when ``ipw_value`` is True;
+``pref_ret`` / ``pref_mask``: PopArt dual-stream MORL preference return and active mask)."""
 (C_LOGP, C_ADV, C_RET, C_VOLD, C_POL, C_ENT, C_LOGL, C_WIN, C_WINM, C_FLO, C_HP, C_HPM, C_VALID,
- C_REF, C_TKEEP, C_TADD, C_BTEMP, C_COMBAT, C_POTEPS, C_VALW) = range(len(PF_COLS))
+ C_REF, C_TKEEP, C_TADD, C_BTEMP, C_COMBAT, C_POTEPS, C_VALW, C_PREF_RET, C_PREF_MASK) = range(len(PF_COLS))
 NF = len(PF_COLS)
 CRITIC_PF_COLS = ("ret_win", "ret_prog", "ret_surv")
 """The critic's columns, after :data:`PF_COLS` in a critic learner only (notes/critic/contract.md 4.3; the fight-head
@@ -562,6 +564,15 @@ class MicroStepper:
             p_tgt = hl_gauss_probs(ret, self._val_edges, self._val_vmin, self._val_vmax, self._val_sigma)
             ce = -(p_tgt * F.log_softmax(out["value_logits"], dim=-1)).sum(-1)
             loss_v = (ce * vw).sum() / v_den
+        elif "value_norm" in out and "pref_value_norm" in out:
+            orig_net = getattr(self.net, "_orig_mod", self.net)
+            ret_main_n = (ret - orig_net.popart_mean[0]) / orig_net.popart_std[0]
+            err2 = (out["value_norm"] - ret_main_n).square()
+            loss_v_main = 0.5 * (err2 * vw).sum() / v_den * den[D_VSCALE]
+            pm_pref = pf[:, C_PREF_MASK] * pf[:, C_VALID]
+            ret_pref_n = (pf[:, C_PREF_RET] - orig_net.popart_mean[1]) / orig_net.popart_std[1]
+            loss_v_pref = 0.5 * ((out["pref_value_norm"] - ret_pref_n).square() * pm_pref).sum() / pm_pref.sum().clamp_min(1.0)
+            loss_v = loss_v_main + loss_v_pref
         else:
             err2 = (v - ret).square()
             if cfg.value_clip is not None:

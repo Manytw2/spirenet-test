@@ -132,6 +132,8 @@ class ModelConfig:
     """Zero-gated class/card/var/potion mechanism encoder (False = off, omitted from model_config_dict)."""
     tactical_mech: bool = False
     """Direct zero-init PowerMech + ForecastMultiHitFix + 16-step GPU Map DAG DP + Shop/Event/Class Globals."""
+    pref_value_head: bool = False
+    """PopArt dual-head Vector Critic (V_main + V_pref) for scale-invariant resource-preference MORL."""
     plan_slots: int = 0
     """Zero-init Plan Token slots (0 = off, omitted from model_config_dict; 1..MAX_PLAN_SLOTS)."""
     structured_obs: bool = False
@@ -209,6 +211,8 @@ def model_config_dict(config: ModelConfig) -> dict[str, Any]:
         del d["crystal_mech"]
     if not config.class_deck_mech:
         del d["class_deck_mech"]
+    if not config.pref_value_head:
+        del d["pref_value_head"]
     return d
 
 
@@ -435,6 +439,7 @@ class SpireNet(nn.Module):
                                        nn.GELU(approximate="tanh"), nn.Linear(d, 1, bias=False))
         self.value_head: nn.Sequential | None = None
         self.val_dist: nn.Sequential | None = None
+        self.pref_value_head: nn.Sequential | None = None
         if config.value_bins > 0:
             self.val_dist = _norm_mlp(d, config.value_bins)
             edges = torch.linspace(config.value_vmin, config.value_vmax, config.value_bins + 1, dtype=torch.float32)
@@ -442,6 +447,12 @@ class SpireNet(nn.Module):
             self.register_buffer("val_centers", 0.5 * (edges[:-1] + edges[1:]), persistent=False)
         else:
             self.value_head = _norm_mlp(d, 1)
+        if config.pref_value_head:
+            self.pref_value_head = _norm_mlp(d, 1)
+            self.register_buffer("popart_mean", torch.zeros(2, dtype=torch.float32))
+            self.register_buffer("popart_std", torch.ones(2, dtype=torch.float32))
+            self.register_buffer("popart_sq", torch.ones(2, dtype=torch.float32))
+            self.register_buffer("popart_inited", torch.zeros(2, dtype=torch.bool))
         self.aux_head = _norm_mlp(d, 3)
         self.history_proj: nn.Linear | None = None
         self.plan_cond_emb: nn.Embedding | None = None
@@ -1071,10 +1082,58 @@ class SpireNet(nn.Module):
         return {"logits": logits, **self._value_outputs(g),
                 "pwin_logit": aux[:, 0], "floors_pred": aux[:, 1], "hp_pred": aux[:, 2]}, h, c
 
+    @torch.no_grad()
+    def popart_update(self, ret_main: Tensor, ret_pref: Tensor | None = None, *,
+                      beta: float = 1e-2, min_std: float = 1e-4) -> None:
+        """Exact PopArt update (van Hasselt et al., 2016) for the 2-head Vector Critic (main, pref).
+
+        Updates running (mean, std) of each return stream and rescales the final linear layer of
+        ``value_head`` / ``pref_value_head`` so unnormalized value predictions are preserved exactly.
+        """
+        if self.pref_value_head is None or self.value_head is None:
+            return
+        heads = (self.value_head[1][2], self.pref_value_head[1][2])
+        streams = (ret_main, ret_pref)
+        for idx, (lin, ret) in enumerate(zip(heads, streams)):
+            if ret is None or ret.numel() < 2:
+                continue
+            assert isinstance(lin, nn.Linear)
+            r = ret.detach().float()
+            b_mean = r.mean()
+            b_sq = (r * r).mean()
+            old_mean = self.popart_mean[idx].clone()
+            old_std = self.popart_std[idx].clone()
+            if not bool(self.popart_inited[idx].item()):
+                new_mean = b_mean
+                new_sq = b_sq
+                self.popart_inited[idx] = True
+            else:
+                new_mean = (1.0 - beta) * old_mean + beta * b_mean
+                new_sq = (1.0 - beta) * self.popart_sq[idx] + beta * b_sq
+            new_var = (new_sq - new_mean * new_mean).clamp_min(min_std * min_std)
+            new_std = new_var.sqrt()
+            # Preserve exact unnormalized output: old_std * (w @ h + b) + old_mean == new_std * (w' @ h + b') + new_mean
+            ratio = old_std / new_std
+            lin.weight.mul_(ratio)
+            if lin.bias is not None:
+                lin.bias.mul_(old_std).add_(old_mean - new_mean).div_(new_std)
+            self.popart_mean[idx] = new_mean
+            self.popart_std[idx] = new_std
+            self.popart_sq[idx] = new_sq
+
     def _value_outputs(self, g: Tensor) -> dict[str, Tensor]:
         if self.val_dist is None:
             assert self.value_head is not None
-            return {"value": self.value_head(g).squeeze(-1).float()}
+            v_norm = self.value_head(g).squeeze(-1).float()
+            if self.pref_value_head is not None:
+                pv_norm = self.pref_value_head(g).squeeze(-1).float()
+                return {
+                    "value": v_norm * self.popart_std[0] + self.popart_mean[0],
+                    "value_norm": v_norm,
+                    "pref_value": pv_norm * self.popart_std[1] + self.popart_mean[1],
+                    "pref_value_norm": pv_norm,
+                }
+            return {"value": v_norm}
         v_logits = self.val_dist(g).float()
         v = (F.softmax(v_logits, dim=-1) * self.val_centers).sum(-1)
         return {"value": v, "value_logits": v_logits}
@@ -1207,6 +1266,7 @@ class GraphRunner:
         self.draw_k = net.critic.cfg.draw_k if critic and net.critic is not None else 0
         orig_net = getattr(net, "_orig_mod", net)
         self.random_ban_input = bool(getattr(getattr(orig_net, "config", None), "random_ban_input", False))
+        self.include_pref_value = getattr(orig_net, "pref_value_head", None) is not None
         self.device = next(net.parameters()).device
         if self.device.type != "cuda":
             raise ValueError("GraphRunner needs a CUDA model")
@@ -1320,6 +1380,8 @@ class GraphRunner:
                     lv.append(outputs["vc"].float())
                 if self.include_pwin:
                     lv.append(outputs["pwin_logit"].float()[:, None])
+                if self.include_pref_value:
+                    lv.append(outputs["pref_value"].float()[:, None])
                 outputs["_lv"] = torch.cat(lv, 1)
         g = _Graph(graph, inputs, outputs, dev_buf)
         assert not self.critic or "vc" in outputs

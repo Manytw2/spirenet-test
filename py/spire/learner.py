@@ -201,6 +201,8 @@ class PPOConfig:
     combat_temperature: float = 1.0
     # EXP-10: probability of masking the Top-1 legal action on non-combat macro steps (exact PPO behaviour accounting)
     macro_top1_mask_prob: float = 0.0
+    # PopArt dual-stream MORL: dimensionless weight on normalized preference advantage (A_total = A_main_norm + pref_adv_coef * A_pref_norm)
+    pref_adv_coef: float = 0.2
     # unbiased combat potion exploration in configured enum:RoomType rooms (0.0 = off, omitted from config dicts)
     potion_exploration: float = 0.0
     potion_exploration_rooms: tuple[str, ...] = DEFAULT_POTION_EXPLORATION_ROOMS
@@ -1264,6 +1266,15 @@ class Learner:
                 self.stepper.next_micros = None
                 self.stepper.stop_pending = False
                 self.stepper.allow_lookahead = self.stepper.replay_is_pure_backward()
+            orig_net = getattr(self.net, "_orig_mod", self.net)
+            if getattr(orig_net, "pref_value_head", None) is not None:
+                ret_m = torch.as_tensor(rb.returns, device=self.device, dtype=torch.float32)
+                ret_p = (
+                    torch.as_tensor(rb.pref_returns[rb.pref_active], device=self.device, dtype=torch.float32)
+                    if rb.pref_returns is not None and rb.pref_active is not None and rb.pref_active.any()
+                    else None
+                )
+                orig_net.popart_update(ret_m, ret_p)
             t_prep = time.perf_counter()
             for epoch in range(cfg.epochs):
                 parts = np.array_split(rows[self.rng.permutation(n_kept)], n_mb)
@@ -1702,6 +1713,16 @@ class Learner:
             by_lineup=cfg.adv_norm_by_lineup,
             balance_loss=cfg.balance_lineup_loss,
         )
+        if rb.pref_advantages is not None and rb.pref_active is not None and cfg.pref_adv_coef > 0.0:
+            pref_pol = pol & rb.pref_active
+            if pref_pol.any():
+                adv_p = _normalize_advantages(
+                    rb.pref_advantages, pref_pol, rb.characters,
+                    adv_norm=True,
+                    by_lineup=cfg.adv_norm_by_lineup,
+                    balance_loss=cfg.balance_lineup_loss,
+                )
+                adv = adv + np.where(rb.pref_active, cfg.pref_adv_coef * adv_p, 0.0).astype(np.float32)
         n = len(rb)
         pf = np.empty((n, NF if cfg.critic is None else NF_CRITIC), np.float32)
         col = PF_COLS.index
@@ -1730,6 +1751,8 @@ class Learner:
         pf[:, col("combat")] = combat
         pf[:, col("pot_eps")] = self._potion_eps_array(rb, blk)
         pf[:, col("val_w")] = 1.0
+        pf[:, col("pref_ret")] = rb.pref_returns if rb.pref_returns is not None else 0.0
+        pf[:, col("pref_mask")] = rb.pref_active.astype(np.float32) if rb.pref_active is not None else 0.0
         if cfg.critic is not None:  # the tower's targets (CRITIC_PF_COLS, after PF_COLS)
             pf[:, NF:NF_CRITIC] = self._critic_targets(rb)
         pi = np.stack([rb.actions.astype(np.int64), rb.kinds.astype(np.int64)], 1)

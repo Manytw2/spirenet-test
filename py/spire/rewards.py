@@ -310,6 +310,8 @@ class EpisodeTargets:
     n_combats: int = field(default=0)
     # the five components in float64 (the critic's component rewards are summed from these: notes/critic/contract.md 4.1)
     components64: dict[str, NDArray[np.float64]] = field(default_factory=dict)
+    # PopArt dual-stream MORL: pure resource-preference shaping reward (separate from main task rewards)
+    pref_rewards: F32 | None = None
 
 
 RESOURCE_PREFS: tuple[tuple[float, float, float, float, float], ...] = (
@@ -371,20 +373,26 @@ def episode_targets(
         ic[-1] = bool(F[-1, _IC])  # failure ends the objective, but does not observe post-combat HP
     hp = F[:, _HP]
     phi = cfg.hp_coef * np.where(term, 0.0, hp)
-    if cfg.resource_prefs and pref_id > 0:
-        w_hp, w_rel, w_gld, w_dck, w_pot = cfg.pref_weights(pref_id)
-        gold_a = np.fromiter((f.gold for f in facts), dtype=np.float64, count=n)
-        deck_a = np.fromiter((f.deck_count for f in facts), dtype=np.float64, count=n)
-        rel_a = np.fromiter((f.n_relics for f in facts), dtype=np.float64, count=n)
-        pot_a = np.fromiter((f.n_potions for f in facts), dtype=np.float64, count=n)
-        res_phi = (
-            w_hp * hp
-            + w_rel * (rel_a / 10.0)
-            + w_gld * (gold_a / 300.0)
-            + w_dck * (deck_a / 20.0)
-            + w_pot * (pot_a / 3.0)
-        )
-        phi = phi + np.where(term, 0.0, res_phi)
+    pref_rewards: F32 | None = None
+    if cfg.resource_prefs:
+        if pref_id > 0 and pref_id < len(RESOURCE_PREFS):
+            w_hp, w_rel, w_gld, w_dck, w_pot = RESOURCE_PREFS[pref_id]
+            gold_a = np.fromiter((f.gold for f in facts), dtype=np.float64, count=n)
+            deck_a = np.fromiter((f.deck_count for f in facts), dtype=np.float64, count=n)
+            rel_a = np.fromiter((f.n_relics for f in facts), dtype=np.float64, count=n)
+            pot_a = np.fromiter((f.n_potions for f in facts), dtype=np.float64, count=n)
+            res_phi = np.where(
+                term,
+                0.0,
+                w_hp * hp
+                + w_rel * (rel_a / 10.0)
+                + w_gld * (gold_a / 300.0)
+                + w_dck * (deck_a / 20.0)
+                + w_pot * (pot_a / 3.0),
+            )
+            pref_rewards = (cfg.gamma * res_phi[1:] - res_phi[:-1]).astype(np.float32)
+        else:
+            pref_rewards = np.zeros(n - 1, dtype=np.float32)
 
     same_floor = floor[1:] == floor[:-1]
     continues = ic[:-1] & ic[1:] & same_floor  # frames t and t+1 are in the same combat
@@ -423,6 +431,7 @@ def episode_targets(
         hp_post=hp_post.astype(np.float32),
         hp_mask=np.isfinite(hp_post),
         n_combats=n_combats,
+        pref_rewards=pref_rewards,
         components64=comp,
     )
     if finished:
