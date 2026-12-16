@@ -1266,7 +1266,7 @@ class Learner:
                 self.stepper.next_micros = None
                 self.stepper.stop_pending = False
                 self.stepper.allow_lookahead = self.stepper.replay_is_pure_backward()
-            orig_net = getattr(self.net, "_orig_mod", self.net)
+            orig_net = getattr(self.model, "_orig_mod", self.model)
             if getattr(orig_net, "pref_value_head", None) is not None:
                 ret_m = torch.as_tensor(rb.returns, device=self.device, dtype=torch.float32)
                 ret_p = (
