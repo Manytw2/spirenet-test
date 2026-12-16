@@ -1063,6 +1063,8 @@ class _Env:
     deadline: float = 0.0  # monotonic seconds
     discard: bool = False  # waiting for the re-sent OBS after an ERROR, then RESET
     dead: bool = False
+    ep_idx: int = 0
+    pref_id: int = 0
     t_start: float = 0.0
     decisions: int = 0
     auto_steps: int = 0
@@ -1959,6 +1961,15 @@ class Actor:
                 f = rcfg.faction_of(env.env_id)
                 if f:
                     samples[i].raw[0, fslot] = f
+        if self.store is not None and self.store.reward_cfg.resource_prefs:
+            rcfg = self.store.reward_cfg
+            pslots = tok.pref_slots
+            for i, env in enumerate(ready):
+                if env.pref_id:
+                    w = rcfg.pref_weights(env.pref_id)
+                    raw0 = samples[i].raw[0]
+                    for k in range(5):
+                        raw0[pslots[k]] = int(round(w[k] * 100.0))
         if self.plans is not None and self._pack_plan_cond and kind == _PLAIN:
             for i, env in enumerate(ready):
                 if env.plan_id > 0:
@@ -2593,8 +2604,15 @@ class Actor:
                                                                 self.plans.pivot_floor_max + 1))
                         env.plan_pivot_target = self.plan_lib.sample_plan(rng, exclude=pid)
             if self.store is not None:
+                if self.store.reward_cfg.resource_prefs and not env.scout and env.kid is None:
+                    from .rewards import RESOURCE_PREFS
+                    env.pref_id = (env.ep_idx + env.env_id // 6) % len(RESOURCE_PREFS)
+                    env.ep_idx += 1
+                else:
+                    env.pref_id = 0
                 self.store.begin_episode(env.env_id, job.characters, job.ascension,
-                                         -1 if job.seed is None else seed_to_wire(job.seed), scout=env.scout)
+                                         -1 if job.seed is None else seed_to_wire(job.seed),
+                                         scout=env.scout, pref_id=env.pref_id)
             if self.taste is not None and not env.scout:
                 self.taste.begin(env.env_id, job.characters)
             if self.gym is not None and self.gym.explorer is not None and env.scout:

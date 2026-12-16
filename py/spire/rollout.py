@@ -83,6 +83,7 @@ class EpisodeMeta:
     seed_id: int = -1  # the trainer's seed / panel id of the run (never observed by the policy)
     fork_group: int = 0  # p12: non-zero positive group id shared by sibling practice children (0 = off / plain)
     fork_start: int = 0  # p12: episode step index of the fork decision (door step) for fork_group != 0
+    pref_id: int = 0  # EXP-11: 5-resource MORL preference prototype index (0 = neutral)
 
     def __post_init__(self) -> None:
         assert 1 <= len(self.characters) <= 4
@@ -470,10 +471,11 @@ class RolloutStore:
         return env_id in self._tracks
 
     def begin_episode(self, env_id: int, characters: Sequence[int], ascension: int = 0,
-                      seed_id: int = -1, *, scout: bool = False) -> EpisodeMeta:
+                      seed_id: int = -1, *, scout: bool = False, pref_id: int = 0) -> EpisodeMeta:
         if env_id in self._tracks:
             raise RuntimeError(f"env {env_id}: begin_episode while an episode is open")
-        meta = EpisodeMeta(env_id, self._next_uid, tuple(int(c) for c in characters), int(ascension), int(seed_id))
+        meta = EpisodeMeta(env_id, self._next_uid, tuple(int(c) for c in characters), int(ascension), int(seed_id),
+                           pref_id=int(pref_id))
         self._next_uid += 1
         stats = self.scout_stats if scout else self.stats
         self._tracks[env_id] = _Track(meta, stats, scout=scout)
@@ -670,7 +672,7 @@ class RolloutStore:
             self._drop(env_id, "aborted")
             return Outcome.ABORTED
         rcfg = self.reward_cfg.for_faction(self.reward_cfg.faction_of(env_id))
-        targets = episode_targets([*tr.facts, terminal], self.rooms, rcfg)
+        targets = episode_targets([*tr.facts, terminal], self.rooms, rcfg, pref_id=tr.meta.pref_id)
         if tr.scout:  # nothing to release: counted in scout_stats
             del self._tracks[env_id]
             if targets.outcome.dropped:
@@ -730,7 +732,7 @@ class RolloutStore:
             return
         if tr.n_steps > tr.base:
             rcfg = self.reward_cfg.for_faction(self.reward_cfg.faction_of(env_id))
-            targets = episode_targets([*tr.facts, next_facts], self.rooms, rcfg)
+            targets = episode_targets([*tr.facts, next_facts], self.rooms, rcfg, pref_id=tr.meta.pref_id)
             tr.pending.append(tr.open.seal(tr.meta, SegmentEnd.TRUNCATED, next_value,
                                            next_sample if self.cfg.keep_bootstrap_sample else None, self.advice, self.judged, self.taste, self.beh_temp,
                                            critic=self.critic, boot_c=next_values_c,
@@ -787,7 +789,7 @@ class RolloutStore:
     def _force_release(self, tr: _Track) -> None:
         # Every sealed segment has its next step recorded, so its rewards are known.
         rcfg = self.reward_cfg.for_faction(self.reward_cfg.faction_of(tr.meta.env_id))
-        self._release(tr, episode_targets(tr.facts, self.rooms, rcfg), len(tr.pending))
+        self._release(tr, episode_targets(tr.facts, self.rooms, rcfg, pref_id=tr.meta.pref_id), len(tr.pending))
         tr.stats.forced_releases += 1
 
 

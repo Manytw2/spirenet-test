@@ -82,7 +82,10 @@ from .schema import (
     VOCAB_UNK,
     FrameFlag,
     G,
+    ItemZone,
     MsgType,
+    PotionCol,
+    RelicCol,
     Result,
     SeatCol,
     Table,
@@ -109,6 +112,10 @@ class Facts(NamedTuple):
     elites_won: int = 0  # GLOBAL[ELITES_WON]
     bosses_won: int = 0  # GLOBAL[BOSSES_WON]
     terminal_reason: int = 0  # GLOBAL[TERMINAL_REASON] of a TERMINAL frame (0 for OBS frames)
+    gold: float = 0.0
+    deck_count: float = 0.0
+    n_relics: float = 0.0
+    n_potions: float = 0.0
 
     @property
     def terminal(self) -> bool:
@@ -123,7 +130,8 @@ class Facts(NamedTuple):
 _TRUNC = frozenset(int(r) for r in TRUNCATION_REASONS)
 _CAPS = frozenset((int(TerminalReason.DECISION_CAP), int(TerminalReason.COMBAT_TURN_CAP)))
 _LOSS = int(Result.LOSS)
-(_MSG, _RES, _KIND, _FLOOR, _ROOM, _IC, _HP, _NACT, _OVF, _ELITES, _BOSSES, _REASON) = range(len(Facts._fields))
+(_MSG, _RES, _KIND, _FLOOR, _ROOM, _IC, _HP, _NACT, _OVF, _ELITES, _BOSSES, _REASON,
+ _GOLD, _DECK, _RELICS, _POTIONS) = range(len(Facts._fields))
 _HP_COLS = [int(SeatCol.HP), int(SeatCol.MAX_HP)]
 
 
@@ -181,10 +189,22 @@ def frame_facts(frame: Frame) -> Facts:
     if n >= 0 and frame._tables is None:  # SEATS straight from the payload bytes
         v = _SEAT_ROWS[n].unpack_from(frame.payload, frame.offsets[_SEATS_T] * 4)
         hp = _team_hp_lists(v[_S_HP::_SEAT_W], v[_S_MAX::_SEAT_W])
+        gold = (sum(v[int(SeatCol.GOLD)::_SEAT_W]) / n) if n > 0 else 0.0
+        deck_cnt = (sum(v[int(SeatCol.DECK_COUNT)::_SEAT_W]) / n) if n > 0 else 0.0
     else:
-        hp = team_hp_fraction(frame.table(Table.SEATS))
+        st = frame.table(Table.SEATS)
+        hp = team_hp_fraction(st)
+        gold = float(st[:, int(SeatCol.GOLD)].mean()) if len(st) > 0 else 0.0
+        deck_cnt = float(st[:, int(SeatCol.DECK_COUNT)].mean()) if len(st) > 0 else 0.0
+    if msg == _OBS:
+        rt = frame.table(Table.RELICS)
+        n_relics = float((rt[:, int(RelicCol.ZONE)] == int(ItemZone.OWNED)).sum()) if len(rt) > 0 else 0.0
+        pt = frame.table(Table.POTIONS)
+        n_potions = float((pt[:, int(PotionCol.ZONE)] == int(ItemZone.OWNED)).sum()) if len(pt) > 0 else 0.0
+    else:
+        n_relics = n_potions = 0.0
     return Facts(msg, frame.result, kind, floor, room, bool(ic), hp, frame.n_actions, bool(frame.flags & _F_OVF),
-                 elites, bosses, reason if msg == _TERMINAL else 0)
+                 elites, bosses, reason if msg == _TERMINAL else 0, gold, deck_cnt, n_relics, n_potions)
 
 
 @dataclass(frozen=True)
@@ -218,6 +238,16 @@ class RewardConfig:
     faction_b_floor: float = 0.0
     faction_b_elite: float = 0.0
     faction_stride: int = 6  # env_id // faction_stride % 2 (6 = 1 full 6-char lineup per faction per actor)
+    # EXP-11: 5-resource preference-conditioned MORL (w_hp, w_relic, w_gold, w_deck, w_potion)
+    resource_prefs: bool = False
+    resource_pref_scale: float = 1.0
+
+    def pref_weights(self, pref_id: int) -> tuple[float, float, float, float, float]:
+        if not self.resource_prefs or pref_id <= 0 or pref_id >= len(RESOURCE_PREFS):
+            return (0.0, 0.0, 0.0, 0.0, 0.0)
+        s = float(self.resource_pref_scale)
+        w = RESOURCE_PREFS[pref_id]
+        return (w[0] * s, w[1] * s, w[2] * s, w[3] * s, w[4] * s)
 
     def __post_init__(self) -> None:
         if self.kills not in ("counters", "rooms"):
@@ -282,7 +312,24 @@ class EpisodeTargets:
     components64: dict[str, NDArray[np.float64]] = field(default_factory=dict)
 
 
-def episode_targets(facts: Sequence[Facts], rooms: RoomIds, cfg: RewardConfig = RewardConfig()) -> EpisodeTargets:
+RESOURCE_PREFS: tuple[tuple[float, float, float, float, float], ...] = (
+    (0.0, 0.0, 0.0, 0.0, 0.0),    # 0: neutral baseline
+    (0.05, 0.0, 0.0, 0.0, 0.0),   # 1: HP-focused
+    (0.0, 0.05, 0.0, 0.0, 0.0),   # 2: Relic-focused
+    (0.0, 0.0, 0.05, 0.0, 0.0),   # 3: Gold-focused
+    (0.0, 0.0, 0.0, 0.05, 0.0),   # 4: Thick-deck-focused
+    (0.0, 0.0, 0.0, -0.05, 0.0),  # 5: Thin-deck-focused
+    (0.0, 0.0, 0.0, 0.0, 0.05),   # 6: Potion-focused
+)
+
+
+def episode_targets(
+    facts: Sequence[Facts],
+    rooms: RoomIds,
+    cfg: RewardConfig = RewardConfig(),
+    *,
+    pref_id: int = 0,
+) -> EpisodeTargets:
     """Rewards and targets from the facts of an episode prefix, in frame order.
 
     ``facts`` = the decision frames of the episode so far, optionally followed by its TERMINAL
@@ -324,6 +371,20 @@ def episode_targets(facts: Sequence[Facts], rooms: RoomIds, cfg: RewardConfig = 
         ic[-1] = bool(F[-1, _IC])  # failure ends the objective, but does not observe post-combat HP
     hp = F[:, _HP]
     phi = cfg.hp_coef * np.where(term, 0.0, hp)
+    if cfg.resource_prefs and pref_id > 0:
+        w_hp, w_rel, w_gld, w_dck, w_pot = cfg.pref_weights(pref_id)
+        gold_a = np.fromiter((f.gold for f in facts), dtype=np.float64, count=n)
+        deck_a = np.fromiter((f.deck_count for f in facts), dtype=np.float64, count=n)
+        rel_a = np.fromiter((f.n_relics for f in facts), dtype=np.float64, count=n)
+        pot_a = np.fromiter((f.n_potions for f in facts), dtype=np.float64, count=n)
+        res_phi = (
+            w_hp * hp
+            + w_rel * (rel_a / 10.0)
+            + w_gld * (gold_a / 300.0)
+            + w_dck * (deck_a / 20.0)
+            + w_pot * (pot_a / 3.0)
+        )
+        phi = phi + np.where(term, 0.0, res_phi)
 
     same_floor = floor[1:] == floor[:-1]
     continues = ic[:-1] & ic[1:] & same_floor  # frames t and t+1 are in the same combat

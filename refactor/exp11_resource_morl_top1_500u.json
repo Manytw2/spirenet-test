@@ -1,0 +1,83 @@
+{
+  "run_name": "EXP-11-resource-morl-top1-500u",
+  "run_root": "refactor/runs",
+  "topology": "processes",
+  "seed": 20261216,
+  "max_updates": 500,
+  "vocab": "host",
+  "catalog": "host",
+  "metrics_interval_s": 10.0,
+  "tokenizer": {
+    "cycle_ban": true,
+    "commit_select": false,
+    "commit_removal": true
+  },
+  "rewards": {
+    "hp_coef": 0.0,
+    "resource_prefs": true,
+    "resource_pref_scale": 1.0
+  },
+  "model": {
+    "override": {
+      "d_model": 256,
+      "n_layers": 4,
+      "n_heads": 4,
+      "d_ff": 512,
+      "d_id": 64,
+      "d_cond": 64,
+      "d_static": 128
+    }
+  },
+  "ppo": {
+    "epochs": 1,
+    "minibatch": 512,
+    "micro_batch": 256,
+    "lr": 0.0002,
+    "target_kl": 0.03,
+    "ent_coef": 0.006,
+    "adv_norm_by_lineup": true,
+    "balance_lineup_loss": true,
+    "macro_top1_mask_prob": 0.2,
+    "gae": {
+      "macro_micro": true,
+      "stitch_segments": false
+    }
+  },
+  "rollout": {
+    "segment_len": 128
+  },
+  "episodes": {
+    "lineups": [
+      ["IRONCLAD", 1.0],
+      ["SILENT", 1.0],
+      ["DEFECT", 1.0],
+      ["REGENT", 1.0],
+      ["NECROBINDER", 1.0],
+      ["FOOL", 1.0]
+    ],
+    "ascensions": [
+      [0, 1.0]
+    ],
+    "partition_envs": true
+  },
+  "hosts": {
+    "real": true,
+    "real_config": "D:/dev/spirenet/refactor/win_host.toml",
+    "transport": "stdio",
+    "envs_per_actor": 12,
+    "canonical_rest": true
+  },
+  "actor": {
+    "actors": 2,
+    "device": "cuda",
+    "compile": false
+  },
+  "learner": {
+    "device": "cuda",
+    "iteration_samples": 2048,
+    "ring_capacity_samples": 16384,
+    "blocking_sync": false,
+    "compile": false,
+    "cuda_graphs": true
+  }
+}
