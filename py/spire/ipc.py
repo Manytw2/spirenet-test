@@ -42,6 +42,7 @@ _TEMP_ARRAYS = ("beh_temp",)  # only in blobs of segments that carry a behaviour
 _MAXPROB_ARRAYS = ("beh_max_prob",)  # only in blobs of segments that carry beh_max_prob (state_only filter)
 # only in blobs of segments that carry the critic record (notes/critic/contract.md 3); rewards_c is filled at release
 _CRITIC_ARRAYS = ("values_c", "crit", "bootstrap_c", "rewards_c")
+_COMBAT_HP_ARRAYS = ("combat_hp_loss", "combat_hp_loss_room")
 _PROG_ARRAYS = ("rewards_prog",)  # p12: floor + elite + boss rewards (omitted when None)
 
 
@@ -131,6 +132,9 @@ def encode_segment(seg: Segment) -> tuple[bytes, list[np.ndarray]]:
             arrays[name] = np.ascontiguousarray(getattr(seg, name))
     if seg.rewards_prog is not None:
         for name in _PROG_ARRAYS:
+            arrays[name] = np.ascontiguousarray(getattr(seg, name))
+    if seg.combat_hp_loss is not None and seg.combat_hp_loss_room is not None:
+        for name in _COMBAT_HP_ARRAYS:
             arrays[name] = np.ascontiguousarray(getattr(seg, name))
     m = seg.meta
     manifest = []
@@ -240,6 +244,9 @@ def decode_segment(blob: bytes | bytearray | memoryview) -> Segment:
             setattr(seg, name, arr[name])
     if "rewards_prog" in arr:
         for name in _PROG_ARRAYS:
+            setattr(seg, name, arr[name])
+    if "combat_hp_loss" in arr:
+        for name in _COMBAT_HP_ARRAYS:
             setattr(seg, name, arr[name])
     return seg
 
