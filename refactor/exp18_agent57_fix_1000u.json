@@ -3,7 +3,7 @@
   "run_root": "refactor/runs",
   "topology": "processes",
   "seed": 20261216,
-  "max_updates": 4000,
+  "max_updates": 25000,
   "vocab": "host",
   "catalog": "host",
   "metrics_interval_s": 10.0,
