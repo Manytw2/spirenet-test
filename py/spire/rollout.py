@@ -344,7 +344,7 @@ class SiblingBarrier:
 class _Open:
     __slots__ = ("start", "samples", "actions", "logp", "values", "kinds", "n_legal", "versions", "t_first", "t_last",
                  "advice_row", "advice_hp", "advice_rule", "advice_sign", "t_keep", "t_add", "beh_temp",
-                 "beh_max_prob", "values_c", "crit")
+                 "beh_max_prob", "values_c", "crit", "pref_values")
 
     def __init__(self, start: int) -> None:
         self.start = start
