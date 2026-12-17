@@ -417,15 +417,15 @@ class WeightSource(ABC):
     def poll(self, have_version: int) -> tuple[int, dict[str, Tensor]] | None: ...
 
 
-def _retry(fn: Callable[[], Any], attempts: int = 50, delay: float = 0.01) -> Any:
-    """Windows refuses to replace / open a file another process holds open; retry briefly."""
+def _retry(fn: Callable[[], Any], attempts: int = 100, delay: float = 0.01) -> Any:
+    """Windows refuses to replace / open a file another process holds open; retry with backoff."""
     for i in range(attempts):
         try:
             return fn()
         except PermissionError:
             if i == attempts - 1:
                 raise
-            time.sleep(delay)
+            time.sleep(min(delay * (1.0 + 0.1 * i), 0.05))
 
 
 class FileWeightPublisher(WeightPublisher):
@@ -448,8 +448,13 @@ class FileWeightPublisher(WeightPublisher):
         torch.save({"version": version, "state_dict": sd}, tmp)
         _retry(lambda: os.replace(tmp, self.dir / name))
         ptr = self.dir / "LATEST.tmp"
-        ptr.write_text(json.dumps({"version": version, "file": name}), encoding="utf-8")
-        _retry(lambda: os.replace(ptr, self.dir / "LATEST"))
+        try:
+            _retry(lambda: ptr.write_text(json.dumps({"version": version, "file": name}), encoding="utf-8"))
+            _retry(lambda: os.replace(ptr, self.dir / "LATEST"))
+        except PermissionError:
+            # Windows Defender / concurrent actor read can occasionally hold LATEST beyond retry budget;
+            # skip this pointer swap rather than crashing a multi-hour run (next update publishes newer weights).
+            return
         # Files newer than this version were left by a run that went past the checkpoint being
         # resumed: they would sort after (and so evict) every new file until the version caught up.
         files = sorted(self.dir.glob("acting-*.pt"))
