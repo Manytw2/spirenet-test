@@ -132,6 +132,26 @@ def test_macro_micro_reduces_to_standard() -> None:
     np.testing.assert_allclose(all_micro, std, rtol=1e-6, atol=1e-6)
 
 
+def test_macro_vtrace_preserves_micro_gae() -> None:
+    rng = np.random.default_rng(19)
+    cut = make_segment(rng, 8, SegmentEnd.CUT)
+    cut.combat_id = np.array([-1, 0, 0, 0, -1, -1, 1, 1], np.int32)
+    last = make_segment(rng, 5, SegmentEnd.TERMINAL)
+    last.combat_id = np.array([1, 1, -1, 2, 2], np.int32)
+    last.meta = replace(last.meta, characters=(1, 2))
+    segments = [cut, last]
+    gammas = np.array([0.97, 0.999])
+    cfg = GAEConfig(macro_micro=True)
+    exp18_adv, exp18_ret = gae(segments, cfg, gammas=gammas)
+    adv, ret = gae(segments, replace(cfg, macro_micro=False, macro_vtrace=True), gammas=gammas)
+    micro = np.concatenate([s.combat_id >= 0 for s in segments])
+    values = np.concatenate([s.values for s in segments])
+    np.testing.assert_array_equal(adv[micro], exp18_adv[micro])
+    np.testing.assert_array_equal(ret[micro], exp18_ret[micro])
+    np.testing.assert_array_equal(adv[~micro], 0)
+    np.testing.assert_array_equal(ret[~micro], values[~micro])
+
+
 @pytest.mark.parametrize("stitch", [False, True])
 def test_mixed_seat_trace_decay_matches_independent_reference(stitch: bool) -> None:
     cfg = GAEConfig(gamma=0.9998, macro_micro=True, lam_macro=0.81, lam_micro=0.65,

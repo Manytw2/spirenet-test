@@ -46,10 +46,11 @@ GAE semantics (:func:`gae`)
 """
 from __future__ import annotations
 
+import math
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field, asdict, fields
 from enum import IntEnum
 from typing import Any, Callable, Sequence
 
@@ -457,7 +458,7 @@ class RolloutStore:
                  advice: bool = False, judged: bool = False, taste: bool = False, beh_temp: bool = False,
                  beh_max_prob: bool = False,
                  critic_k: int = 0, record_prog: bool = False,
-                 barrier: SiblingBarrier | None = None) -> None:
+                 barrier: SiblingBarrier | None = None, episode_uid_start: int = 0) -> None:
         """``critic_k`` > 0 (a critic run's training actor, notes/critic/contract.md 3): every step carries the
         tower's values (3 floats) and its CRIT row (2 + critic_k int16), every non-TERMINAL segment the tower's
         bootstrap values, every released segment its component rewards."""
@@ -481,7 +482,7 @@ class RolloutStore:
         self.gym_stats = RolloutStats()
         self.scout_stats = RolloutStats()
         self._tracks: dict[int, _Track] = {}
-        self._next_uid = 0
+        self._next_uid = episode_uid_start
 
     def in_episode(self, env_id: int) -> bool:
         return env_id in self._tracks
@@ -843,6 +844,33 @@ class GAEConfig:
     lam_macro: float = 0.95
     lam_micro: float = 0.95
     stitch_segments: bool = False  # trace through adjacent, contiguous fragments of the same episode
+    macro_vtrace: bool = False
+    macro_vtrace_rho_bar: float = 1.0
+    macro_vtrace_c_bar: float = 1.0
+    macro_vtrace_max_len: int = 96
+    macro_vtrace_min_steps: int = 512
+    macro_vtrace_loss_coef: float = 1.0
+
+    def __post_init__(self) -> None:
+        if self.macro_vtrace and self.stitch_segments:
+            raise ValueError("macro_vtrace and stitch_segments are mutually exclusive")
+        if not math.isfinite(self.macro_vtrace_rho_bar) or self.macro_vtrace_rho_bar <= 0.0:
+            raise ValueError("macro_vtrace_rho_bar must be finite and positive")
+        if not math.isfinite(self.macro_vtrace_c_bar) or self.macro_vtrace_c_bar < 0.0:
+            raise ValueError("macro_vtrace_c_bar must be finite and nonnegative")
+        for name in ("macro_vtrace_max_len", "macro_vtrace_min_steps"):
+            size = getattr(self, name)
+            if type(size) is not int or size < 1:
+                raise ValueError(f"{name} must be a positive integer")
+        if not math.isfinite(self.macro_vtrace_loss_coef) or self.macro_vtrace_loss_coef < 0.0:
+            raise ValueError("macro_vtrace_loss_coef must be finite and nonnegative")
+
+    def to_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        for f in fields(self):
+            if f.name.startswith("macro_vtrace") and d[f.name] == f.default:
+                del d[f.name]
+        return d
 
 
 @dataclass
@@ -912,7 +940,10 @@ def _gae64(segments: Sequence[Segment], cfg: GAEConfig, values: Floats | None, b
         return _gae_stitched(segments, cfg, values, bootstrap, rewards, gammas)
     p = _pad(segments, values, bootstrap, rewards)
     g_arr = np.asarray(gammas, dtype=np.float64) if gammas is not None else None
-    adv = _gae_macro_micro(p, cfg, g_arr) if cfg.macro_micro else _gae_standard(p, g_arr if g_arr is not None else cfg.gamma, cfg.lam)
+    if cfg.macro_micro or cfg.macro_vtrace:
+        adv = _gae_macro_micro(p, cfg, g_arr)
+    else:
+        adv = _gae_standard(p, g_arr if g_arr is not None else cfg.gamma, cfg.lam)
     return adv[p.valid], p.v[p.valid]
 
 
@@ -1036,7 +1067,6 @@ def _gae_macro_micro(p: _Padded, cfg: GAEConfig, gammas: F64 | None = None) -> F
     g2 = g[:, None] if isinstance(g, np.ndarray) else g
     valid, cid = p.valid, p.cid
     micro = valid & (cid >= 0)
-    macro = valid & (cid < 0)
     # micro streams: per-decision GAE whose trace stops when the next decision leaves the combat
     delta = (p.r + g2 * _next_values(p) - p.v) * valid
     cont = np.zeros_like(valid)
@@ -1044,14 +1074,20 @@ def _gae_macro_micro(p: _Padded, cfg: GAEConfig, gammas: F64 | None = None) -> F
     n, tmax = delta.shape
     adv = np.zeros_like(delta)
     a_mu = np.zeros(n)
+    k_mu = g * np.asarray([seat_trace_decay(cfg.lam_micro, int(n)) for n in p.n_seats])
+    if cfg.macro_vtrace:
+        for t in range(tmax - 1, -1, -1):
+            a_mu = delta[:, t] + k_mu * cont[:, t] * a_mu
+            adv[:, t] = np.where(micro[:, t], a_mu, 0.0)
+        return adv
     # macro stream state for "the position after t": discounted reward sum up to the next macro
     # step (exclusive), its distance, V and A of that macro step, and whether one exists.
+    macro = valid & (cid < 0)
     s_acc = np.zeros(n)
     dist = np.zeros(n)
     hv = p.boot.copy()
     ha = np.zeros(n)
     hm = np.zeros(n, bool)
-    k_mu = g * np.asarray([seat_trace_decay(cfg.lam_micro, int(n)) for n in p.n_seats])
     lam_macro = np.asarray([seat_trace_decay(cfg.lam_macro, int(n)) for n in p.n_seats])
     for t in range(tmax - 1, -1, -1):
         a_mu = delta[:, t] + k_mu * cont[:, t] * a_mu
@@ -1184,16 +1220,19 @@ def build_batch(segments: Sequence[Segment], gae_cfg: GAEConfig, current_version
     if segments[0].pref_values is not None and int_rewards is not None:
         p_vals = _cat(segments, "pref_values")
         p_rews = np.asarray(int_rewards, np.float32)
-        p_boot = np.fromiter((s.pref_bootstrap for s in segments), np.float64, len(segments))
-        int_cfg = GAEConfig(
-            gamma=float(int_gamma) if int_gamma is not None else gae_cfg.gamma,
-            lam=gae_cfg.lam,
-            macro_micro=gae_cfg.macro_micro,
-            lam_macro=gae_cfg.lam_macro,
-            lam_micro=gae_cfg.lam_micro,
-            stitch_segments=gae_cfg.stitch_segments,
-        )
-        p_adv, p_ret = gae(segments, int_cfg, p_vals, p_boot, p_rews)
+        if gae_cfg.macro_vtrace:
+            p_adv, p_ret = np.zeros_like(p_vals), p_vals
+        else:
+            p_boot = np.fromiter((s.pref_bootstrap for s in segments), np.float64, len(segments))
+            int_cfg = GAEConfig(
+                gamma=float(int_gamma) if int_gamma is not None else gae_cfg.gamma,
+                lam=gae_cfg.lam,
+                macro_micro=gae_cfg.macro_micro,
+                lam_macro=gae_cfg.lam_macro,
+                lam_micro=gae_cfg.lam_micro,
+                stitch_segments=gae_cfg.stitch_segments,
+            )
+            p_adv, p_ret = gae(segments, int_cfg, p_vals, p_boot, p_rews)
         pref_cols = dict(pref_values=p_vals, pref_rewards=p_rews, pref_advantages=p_adv, pref_returns=p_ret)
     if all(s.rnd_obs is not None for s in segments):
         pref_cols["rnd_obs"] = _cat(segments, "rnd_obs")

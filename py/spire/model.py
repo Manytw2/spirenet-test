@@ -43,7 +43,7 @@ from torch import Tensor, nn
 from .tokenize import (CALC_ENTS, CYCLE_BAN_SLOTS, HISTORY_ROWS, HISTORY_STATS, MAX_RANDOM_BAN_CARDS, N_ENT_CALC,
                        N_ENT_FORECAST, N_ENT_LEGACY, SPECS,
                        SYMLOG_CLIP, Batch, BatchShape, EncodedBatch, Ent, FeatureDecoder, Mode, Sample, TokenLayout,
-                       Tokenizer, history_width)
+                       SampleBlock, Tokenizer, history_width)
 from .critic import CriticConfig, CriticTower, crit_width
 from .class_deck_mech import ClassDeckMechModule
 from .class_mech import ClassMech
@@ -1248,7 +1248,7 @@ class GraphRunner:
     """
 
     def __init__(self, net: SpireNet, tokenizer: Tokenizer, *, max_graphs: int = 32,
-                 dtype: torch.dtype = torch.bfloat16, critic: bool = False,
+                 dtype: torch.dtype | None = torch.bfloat16, critic: bool = False,
                  critic_forward: Callable[[Batch, Tensor], dict[str, Tensor]] | None = None,
                  include_pwin: bool = False) -> None:
         """``critic=True`` (a critic run's training actor): the graphs run ``forward_critic`` on the batch's ``crit``
@@ -1256,7 +1256,7 @@ class GraphRunner:
         ``include_pwin=True`` appends ``pwin_logit`` as one extra float32 column after ``value`` (or ``vc``) so
         search/ExIt workers read ``pwin_logit`` from the same CUDA-graphed forward with zero extra passes.
         ``critic_forward`` (critic only): the callable the graphs run instead of ``net.forward_critic`` - its
-        ``torch.compile`` (tree p7)."""
+        ``torch.compile`` (tree p7). ``dtype=None`` disables autocast."""
         self.net, self.tok, self.dtype, self.max_graphs = net, tokenizer, dtype, max_graphs
         assert not critic or net.critic is not None, "GraphRunner(critic=True) needs a network with model.critic"
         assert critic_forward is None or critic, "critic_forward is the entry of a critic graph"
@@ -1285,6 +1285,10 @@ class GraphRunner:
             self._pin.add_(0)
         self.graphs: OrderedDict[BatchShape, _Graph] = OrderedDict()
         self.captures = 0
+        self._block_shapes: dict[tuple[int, int], BatchShape] = {}
+        self._block_stages: list[tuple[Tensor, torch.cuda.Event]] = []
+        self._block_stage = 0
+        self._block_stream: torch.cuda.Stream | None = None
 
     def shape_for(self, samples: Sequence[Sample]) -> BatchShape:
         return self.pad_shape(self.tok.shape_of(samples))
@@ -1317,13 +1321,57 @@ class GraphRunner:
         of the static ``(B, A + 1)`` output ``logits | value`` (``critic``: ``(B, A + 4)`` = ``logits | value | vc``;
         fp32; concatenated inside the graph; valid until the next replay of any graph)."""
         g = self.graphs.get(shape)
-        if g is None or g.packed is None:
+        if g is None or g.packed is None or "_lv" not in g.outputs:
             g = self._capture(shape, packed=host)
         else:
             self.graphs.move_to_end(shape)
             g.packed.copy_(host, non_blocking=True)
         g.graph.replay()
         return g.outputs["_lv"][:n]
+
+    @torch.no_grad()
+    def run_block(self, blk: SampleBlock, idx: np.ndarray) -> tuple[dict[str, Tensor], Batch]:
+        """Collate selected rows into reusable pinned staging and replay a packed policy graph.
+
+        Outputs contain only real rows; input views retain the padded shape. Both are static device
+        views for immediate consumption on the calling stream before the next replay.
+        """
+        assert not self.critic, "block inference has no critic side input"
+        need = self.pad_shape(self.tok.shape_block(blk, idx))
+        key = (need.batch, need.tokens)
+        shape = self._block_shapes.get(key)
+        if shape is None:
+            shape = need
+            self._block_shapes[key] = shape
+        elif not shape.fits(need):
+            self.graphs.pop(shape, None)
+            shape = BatchShape(*(max(a, b) for a, b in zip(shape.astuple(), need.astuple())))
+            self._block_shapes[key] = shape
+        layout, size = packed_layout(shape, self.tok.width, random_ban_input=self.random_ban_input)
+
+        # Staging is shared across shapes. An event protects the host slot until its upload completes.
+        slot = self._block_stage
+        if slot == len(self._block_stages):
+            self._block_stages.append((torch.empty(size, dtype=torch.uint8, pin_memory=True), torch.cuda.Event()))
+        else:
+            buf, event = self._block_stages[slot]
+            event.synchronize()
+            if buf.numel() < size:
+                self._block_stages[slot] = (torch.empty(size, dtype=torch.uint8, pin_memory=True), event)
+        buf, event = self._block_stages[slot]
+        host = buf[:size]
+        self.tok.collate_block_into(blk, idx, shape, {k: v.numpy() for k, v in packed_views(host, layout).items()})
+
+        g = self.graphs.get(shape)
+        if g is None or g.packed is None:
+            g = self._capture(shape, packed=host, packed_readback=False)
+        else:
+            self.graphs.move_to_end(shape)
+            g.packed.copy_(host, non_blocking=True)
+        event.record(torch.cuda.current_stream(self.device))
+        self._block_stage = (slot + 1) % 3
+        g.graph.replay()
+        return {k: v[:len(idx)] for k, v in g.outputs.items() if k != "_lv"}, g.inputs
 
     def __call__(self, samples: Sequence[Sample]) -> dict[str, Tensor]:
         shape = self.shape_for(samples)
@@ -1344,12 +1392,13 @@ class GraphRunner:
         g.graph.replay()
         return {k: v[:n].clone() if clone else v[:n] for k, v in g.outputs.items()}
 
-    def _capture(self, shape: BatchShape, batch: Batch | None = None, *, packed: Tensor | None = None) -> _Graph:
+    def _capture(self, shape: BatchShape, batch: Batch | None = None, *, packed: Tensor | None = None,
+                 packed_readback: bool = True) -> _Graph:
         with CAPTURE_LOCK:
-            return self._capture_locked(shape, batch, packed=packed)
+            return self._capture_locked(shape, batch, packed=packed, packed_readback=packed_readback)
 
     def _capture_locked(self, shape: BatchShape, batch: Batch | None = None, *,
-                        packed: Tensor | None = None) -> _Graph:
+                        packed: Tensor | None = None, packed_readback: bool = True) -> _Graph:
         if self.net.training:
             raise RuntimeError("GraphRunner requires net.eval()")
         dev_buf = None
@@ -1363,26 +1412,38 @@ class GraphRunner:
             assert batch is not None
             inputs = {k: v.to(self.device) for k, v in batch.items()}
         assert ("crit" in inputs) == self.critic, "a critic graph takes crit, any other graph none"
-        side = torch.cuda.Stream(self.device)
+        if packed_readback:
+            side = torch.cuda.Stream(self.device)
+        else:
+            # Allocator blocks in the shared graph pool are reusable only on the same stream.
+            if self._block_stream is None:
+                self._block_stream = torch.cuda.Stream(self.device)
+            side = self._block_stream
         side.wait_stream(torch.cuda.current_stream(self.device))
-        with torch.cuda.stream(side), torch.autocast("cuda", dtype=self.dtype, cache_enabled=False):
+        with torch.cuda.stream(side), torch.autocast("cuda", dtype=self.dtype, enabled=self.dtype is not None,
+                                                     cache_enabled=False):
             for _ in range(2):
                 self._net(inputs)
         torch.cuda.current_stream(self.device).wait_stream(side)
         graph = torch.cuda.CUDAGraph()
-        # thread_local: a learner thread may run CUDA work while an actor thread captures
-        with torch.cuda.graph(graph, pool=self.pool, capture_error_mode="thread_local"), \
-                torch.autocast("cuda", dtype=self.dtype, cache_enabled=False):
-            outputs = self._net(inputs)
-            if dev_buf is not None:  # packed graphs also produce the actor's readback block
-                lv = [outputs["logits"].float(), outputs["value"].float()[:, None]]
-                if self.critic:
-                    lv.append(outputs["vc"].float())
-                if self.include_pwin:
-                    lv.append(outputs["pwin_logit"].float()[:, None])
-                if self.include_pref_value:
-                    lv.append(outputs["pref_value"].float()[:, None])
-                outputs["_lv"] = torch.cat(lv, 1)
+        if not packed_readback:
+            # Block inference shares the device with the captured learner backward passes.
+            with torch.autocast("cuda", dtype=self.dtype, enabled=self.dtype is not None, cache_enabled=False):
+                outputs = capture_graph(graph, lambda: self._net(inputs), pool=self.pool, stream=side)
+        else:
+            # thread_local: a learner thread may run CUDA work while an actor thread captures
+            with torch.cuda.graph(graph, pool=self.pool, capture_error_mode="thread_local"), \
+                    torch.autocast("cuda", dtype=self.dtype, enabled=self.dtype is not None, cache_enabled=False):
+                outputs = self._net(inputs)
+                if dev_buf is not None:  # packed actor graphs also produce the readback block
+                    lv = [outputs["logits"].float(), outputs["value"].float()[:, None]]
+                    if self.critic:
+                        lv.append(outputs["vc"].float())
+                    if self.include_pwin:
+                        lv.append(outputs["pwin_logit"].float()[:, None])
+                    if self.include_pref_value:
+                        lv.append(outputs["pref_value"].float()[:, None])
+                    outputs["_lv"] = torch.cat(lv, 1)
         g = _Graph(graph, inputs, outputs, dev_buf)
         assert not self.critic or "vc" in outputs
         self.graphs[shape] = g

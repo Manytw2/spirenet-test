@@ -147,8 +147,8 @@ class _Res:
     stages: list[_Stage] = field(default_factory=list)
     k: int = 0
     consumed: Any = None  # last use of dev on the compute stream when copies are overlapped
-    # torch.cuda.CUDAGraph per value of MicroStepper.tempered (the body of a tempered iteration differs)
-    graphs: dict[bool, Any] = field(default_factory=dict)
+    # Combat captures key by temperature mode. Macro captures use their own objective.
+    graphs: dict[bool | str, Any] = field(default_factory=dict)
 
 
 class MicroStepper:
@@ -225,6 +225,8 @@ class MicroStepper:
         self.autocast = autocast
         self.n_stages = n_stages
         self.den = torch.zeros(len(DEN_COLS), device=device)
+        self.macro_pref_den = torch.ones((), device=device) if cfg.gae.macro_vtrace else None
+        self.macro_loss_ok = torch.ones((), dtype=torch.bool, device=device) if cfg.gae.macro_vtrace else None
         self._den_host = [torch.zeros(len(DEN_COLS), pin_memory=True) for _ in range(4)]
         self._den_ev: list[Any] = [None] * 4
         self._den_k = 0
@@ -249,6 +251,7 @@ class MicroStepper:
         assert (rules_coef is None) == (rules_acc is None)
         self.rules_coef, self.rules_acc = rules_coef, rules_acc
         self.pool = torch.cuda.graph_pool_handle() if graphs else None
+        self._pool_pin: tuple[torch.cuda.CUDAGraph, Tensor] | None = None
         self._caps: dict[tuple[int, int], BatchShape] = {}
         self._res: dict[BatchShape, _Res] = {}
         self.captures = 0
@@ -276,6 +279,12 @@ class MicroStepper:
         ev.record()
         self._den_ev[k] = ev
 
+    def set_macro_den(self, pol: int, all_rows: int, pref: int, value_scale: float) -> None:
+        assert self.macro_pref_den is not None and self.macro_loss_ok is not None
+        self.set_den(pol, 1, 1, 1, all_rows, value_scale, False)
+        self.macro_pref_den.fill_(pref)
+        self.macro_loss_ok.fill_(True)
+
     # ------------------------------------------------------------------ kickstart
     def set_kick(self, pi_coef: float, v_coef: float) -> None:
         """This update's kickstart coefficients (read by the captured graphs at replay)."""
@@ -289,6 +298,7 @@ class MicroStepper:
         for r in self._res.values():
             r.graphs.clear()
         if self.graphs:
+            self._pool_pin = None
             self.pool = torch.cuda.graph_pool_handle()
 
     # ------------------------------------------------------------------ shapes / buffers
@@ -439,11 +449,11 @@ class MicroStepper:
 
     # ------------------------------------------------------------------ one micro-batch
     def run(self, blk: SampleBlock, idx: np.ndarray, pf_rows: np.ndarray, pi_rows: np.ndarray, bucket: int,
-            crit_rows: np.ndarray | None = None) -> None:
+            crit_rows: np.ndarray | None = None, *, macro: bool = False) -> None:
         """One micro-step over samples ``idx`` of ``blk`` with their training columns ``pf_rows`` (b, NF)
         float32 and ``pi_rows`` (b, 2) int64 (action, kind); gradients accumulate into ``.grad``. A critic
         learner: ``crit_rows`` (b, 2 + K) int16, the samples' CRIT."""
-        assert (crit_rows is not None) == self.critic, "CRIT rows iff a critic learner"
+        assert (crit_rows is not None) == (self.critic and not macro), "CRIT rows iff training the critic tower"
         nat = self.tok.shape_block(blk, idx)
         shape = self.shape_for(nat, batch_cap(self.cfg, bucket))
         r = self._resources(shape)
@@ -476,25 +486,32 @@ class MicroStepper:
         self.micro_steps += 1
         self.padded_samples += shape.batch - b
         if not self.graphs:
-            self._body(r)
+            if macro:
+                self._body(r, macro=True)
+            else:
+                self._body(r)
         else:
-            if self.tempered not in r.graphs:
-                self._capture(r)
-            r.graphs[self.tempered].replay()
+            key = "macro" if macro else self.tempered
+            if key not in r.graphs:
+                if macro:
+                    self._capture(r, macro=True)
+                else:
+                    self._capture(r)
+            r.graphs[key].replay()
         if r.consumed is not None:
             r.consumed.record(torch.cuda.current_stream(self.device))
 
-    def _body(self, r: _Res) -> None:
+    def _body(self, r: _Res, *, macro: bool = False) -> None:
         """Forward + PPO loss + backward + diagnostics of the micro-batch in ``r``'s static buffers."""
         cfg, den, acc = self.cfg, self.den, self.acc
         views = r.views
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.autocast, cache_enabled=False):
             if self.critic:  # forward_critic: the same trunk outputs plus the tower's (notes/critic/contract.md 2.2)
                 views = {k: v for k, v in r.views.items() if k != "crit"}
-                out = self.fwd_critic(views, r.views["crit"])
+                out = self.fwd(views) if macro else self.fwd_critic(views, r.views["crit"])
             else:
                 out = self.fwd(views)
-            if self.teacher is not None:
+            if self.teacher is not None and not macro:
                 with torch.no_grad():
                     t_out = self.teacher(views)
                 out = {**out, "teacher_logits": t_out["logits"], "teacher_value": t_out["value"]}
@@ -510,8 +527,9 @@ class MicroStepper:
         eps = None if self._exploration is None else self._exploration[pi[:, 1]]
         logp_all = legal_uniform_log_probs(logits, eps, reference_probs)
         # the behaviour's log q of every row, with the stored temperature of the step (spire.temperature)
-        logp_beh = tempered_log_probs(logits, pf[:, C_BTEMP], eps, reference_probs) if self.tempered else logp_all
-        if cfg.potion_exploration > 0.0:
+        logp_beh = (tempered_log_probs(logits, pf[:, C_BTEMP], eps, reference_probs)
+                    if self.tempered and not macro else logp_all)
+        if cfg.potion_exploration > 0.0 and not macro:
             pot_mask = batch_potion_mask(r.views, self._choice_verb_slot)
             logp_beh = potion_mix_log_probs(logp_beh, legal, pot_mask, pf[:, C_POTEPS])
         if cfg.macro_top1_mask_prob > 0.0:
@@ -525,6 +543,15 @@ class MicroStepper:
         chosen = logp_beh.gather(1, a[:, None]).squeeze(1)
         if cfg.taste.on or cfg.plans.commit_on:
             chosen = taste_log_prob(chosen, pf[:, C_TKEEP], pf[:, C_TADD])
+        if macro:
+            model = getattr(self.model, "_orig_mod", self.model)
+            ent = -(torch.where(legal, logp_all.exp(), 0.0) * logp_all).sum(-1)
+            assert self.macro_pref_den is not None and self.macro_loss_ok is not None
+            loss = macro_ppo_loss(out, model, cfg, pf, chosen, ent, den[D_POL], den[D_ALL],
+                                  self.macro_pref_den, den[D_VSCALE])
+            self.macro_loss_ok.logical_and_(torch.isfinite(loss.detach()))
+            loss.backward()
+            return
         logp = torch.where(pm, chosen, logp_b)
         log_ratio = logp - logp_b
         ratio = log_ratio.exp()
@@ -566,13 +593,9 @@ class MicroStepper:
             loss_v = (ce * vw).sum() / v_den
         elif "value_norm" in out and "pref_value_norm" in out:
             orig_net = getattr(self.model, "_orig_mod", self.model)
-            ret_main_n = (ret - orig_net.popart_mean[0]) / orig_net.popart_std[0]
-            err2 = (out["value_norm"] - ret_main_n).square()
-            loss_v_main = 0.5 * (err2 * vw).sum() / v_den * den[D_VSCALE]
             pm_pref = pf[:, C_PREF_MASK] * pf[:, C_VALID]
-            ret_pref_n = (pf[:, C_PREF_RET] - orig_net.popart_mean[1]) / orig_net.popart_std[1]
-            loss_v_pref = 0.5 * ((out["pref_value_norm"] - ret_pref_n).square() * pm_pref).sum() / pm_pref.sum().clamp_min(1.0)
-            loss_v = loss_v_main + loss_v_pref
+            loss_v = popart_loss(out, orig_net, ret, vw, v_den, den[D_VSCALE],
+                                 pf[:, C_PREF_RET], pm_pref, pm_pref.sum().clamp_min(1.0))
         else:
             err2 = (v - ret).square()
             if cfg.value_clip is not None:
@@ -619,21 +642,25 @@ class MicroStepper:
                           pmf.sum(), pi[:, 1], ent * pmf, ent_n * pmf, pmf, ((~chosen_legal) & valid).sum(), 0,
                           uniform_ce, base_ent * pmf, base_ent_n * pmf)
 
-    def _capture(self, r: _Res) -> None:
+    def _capture(self, r: _Res, *, macro: bool = False) -> None:
         """Capture the micro-step graph of ``r``: warm-up on a side stream (cuBLAS / autograd workspaces),
         then capture into the shared pool. The warm-up really runs, so gradients, diagnostics and the KL
         sum are saved first and restored afterwards; the capture itself runs nothing. Holds
         :data:`spire.model.CAPTURE_LOCK` (an actor thread of the same process may capture too)."""
         with CAPTURE_LOCK:
-            self._capture_locked(r)
+            if macro:
+                self._capture_locked(r, macro=True)
+            else:
+                self._capture_locked(r)
 
-    def _capture_locked(self, r: _Res) -> None:
+    def _capture_locked(self, r: _Res, *, macro: bool = False) -> None:
         params = [p for p in self.model.parameters() if p.requires_grad]
         if any(p.grad is None for p in params):
             raise RuntimeError("MicroStepper: gradient buffers must exist before a capture")
         ptrs = [p.grad.data_ptr() for p in params]  # type: ignore[union-attr]
         if self._side is None:
             self._side = torch.cuda.Stream(self.device)
+        body = (lambda: self._body(r, macro=True)) if macro else (lambda: self._body(r))
         if not self.captures or self.compiled:
             # the first capture warms up (cuBLAS handles, autograd / attention workspaces) by really running
             # two micro-steps on the capture stream (a compiled forward: before every capture, so that any
@@ -644,6 +671,7 @@ class MicroStepper:
             kick0 = None if self.kick_acc is None else self.kick_acc.clone()
             rules0 = None if self.rules_acc is None else self.rules_acc.clone()
             crit0 = None if self.critic_acc is None else self.critic_acc.clone()
+            finite0 = self.macro_loss_ok.clone() if macro and self.macro_loss_ok is not None else None
             cur = torch.cuda.current_stream(self.device)
             self._side.wait_stream(cur)
             # The first graph primes cuBLAS/autograd. Later shapes of the
@@ -653,7 +681,7 @@ class MicroStepper:
             deterministic = self.copy_stream is not None and self.captures > 0 and self.replay_is_pure_backward()
             with torch.cuda.stream(self._side):
                 for _ in range(1 if deterministic else 2):
-                    self._body(r)
+                    body()
             cur.wait_stream(self._side)
             with torch.no_grad():
                 for p, g0 in zip(params, grads0):
@@ -666,17 +694,25 @@ class MicroStepper:
                     self.rules_acc.copy_(rules0)  # type: ignore[union-attr]
                 if crit0 is not None:
                     self.critic_acc.copy_(crit0)  # type: ignore[union-attr]
-            del grads0, acc0, kl0, kick0, rules0, crit0
+                if finite0 is not None:
+                    self.macro_loss_ok.copy_(finite0)  # type: ignore[union-attr]
+            del grads0, acc0, kl0, kick0, rules0, crit0, finite0
             if self.compiled:
                 # the eager warm-up's blocks (side-stream cache) are not usable by the graph pool: without this the
                 # compiled learner holds the largest eager micro-step twice (measured: OOM at a 4.5 GB cap)
                 if self.copy_stream is None or self._capture_needs_cache():
                     torch.cuda.empty_cache()
+        if self._pool_pin is None:
+            # Keep the shared pool alive when shape growth evicts its last cached training graph.
+            pin = torch.zeros(1, device=self.device)
+            pin_graph = torch.cuda.CUDAGraph()
+            capture_graph(pin_graph, lambda: pin.add_(0), pool=self.pool, stream=self._side)
+            self._pool_pin = (pin_graph, pin)
         g = torch.cuda.CUDAGraph()
-        capture_graph(g, lambda: self._body(r), pool=self.pool, stream=self._side)
+        capture_graph(g, body, pool=self.pool, stream=self._side)
         if [p.grad.data_ptr() for p in params] != ptrs:  # type: ignore[union-attr]
             raise RuntimeError("MicroStepper: a capture replaced gradient buffers (accumulation not in place)")
-        r.graphs[self.tempered] = g
+        r.graphs["macro" if macro else self.tempered] = g
         self.captures += 1
 
     def _capture_needs_cache(self) -> bool:
@@ -691,6 +727,46 @@ class MicroStepper:
     def stats(self) -> dict[str, Any]:
         return {"graphs": self.graphs, "captures": self.captures, "graph_shapes": len(self._res),
                 "micro_steps": self.micro_steps, "padded_samples": self.padded_samples}
+
+
+def popart_loss(out: dict[str, Tensor], model: nn.Module, ret: Tensor, value_weight: Tensor,
+                value_den: float | Tensor, value_scale: float | Tensor, pref_ret: Tensor, pref_weight: Tensor,
+                pref_den: float | Tensor) -> Tensor:
+    ret_main_n = (ret - model.popart_mean[0]) / model.popart_std[0]
+    err2 = (out["value_norm"] - ret_main_n).square()
+    loss_v_main = 0.5 * (err2 * value_weight).sum() / value_den * value_scale
+    ret_pref_n = (pref_ret - model.popart_mean[1]) / model.popart_std[1]
+    loss_v_pref = 0.5 * ((out["pref_value_norm"] - ret_pref_n).square() * pref_weight).sum() / pref_den
+    return loss_v_main + loss_v_pref
+
+
+def macro_ppo_loss(out: dict[str, Tensor], model: nn.Module, cfg: "PPOConfig", pf: Tensor, chosen: Tensor,
+                   ent: Tensor, den_pol: float | Tensor, den_all: float | Tensor, den_pref: float | Tensor,
+                   value_scale: float | Tensor) -> Tensor:
+    """Macro PPO objective with denominators shared by all micro-batches of the update."""
+    pol = pf[:, C_POL]
+    old_logp = pf[:, C_LOGP]
+    ratio = (torch.where(pol > 0, chosen, old_logp) - old_logp).exp()
+    adv = pf[:, C_ADV]
+    surrogate = torch.minimum(ratio * adv, ratio.clamp(1 - cfg.clip, 1 + cfg.clip) * adv)
+    loss_pi = -((surrogate + pf[:, C_ENT] * ent) * pol).sum() / den_pol
+    ret, valid = pf[:, C_RET], pf[:, C_VALID]
+    if "value_norm" in out and "pref_value_norm" in out:
+        loss_v = popart_loss(out, model, ret, valid, den_all, value_scale,
+                             pf[:, C_PREF_RET], pf[:, C_PREF_MASK], den_pref)
+    elif "value_logits" in out:
+        mcfg = model.config
+        target = hl_gauss_probs(ret, model.val_edges, mcfg.value_vmin, mcfg.value_vmax, mcfg.value_sigma)
+        loss_v = -((target * F.log_softmax(out["value_logits"], dim=-1)).sum(-1) * valid).sum() / den_all
+    else:
+        v = out["value"]
+        err2 = (v - ret).square()
+        if cfg.value_clip is not None:
+            old_v = pf[:, C_VOLD]
+            clipped = old_v + (v - old_v).clamp(-cfg.value_clip, cfg.value_clip)
+            err2 = torch.maximum(err2, (clipped - ret).square())
+        loss_v = 0.5 * (err2 * valid).sum() / den_all * value_scale
+    return cfg.gae.macro_vtrace_loss_coef * (loss_pi + cfg.vf_coef * loss_v)
 
 
 def critic_loss(out: dict[str, Tensor], ret_win: Tensor, ret_prog: Tensor, ret_surv: Tensor, valid: Tensor,

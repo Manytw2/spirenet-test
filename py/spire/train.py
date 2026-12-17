@@ -797,6 +797,7 @@ def check_random_ban(cfg: TrainConfig) -> None:
 
 def config_dict(cfg: TrainConfig) -> dict[str, Any]:
     d: dict[str, Any] = json.loads(json.dumps(asdict(cfg)))
+    d["ppo"]["gae"] = cfg.ppo.gae.to_dict()
     if not cfg.practice.enabled:  # a run without practice has the config.json it had before practice existed
         del d["practice"]
     else:
@@ -1329,6 +1330,8 @@ def actor_main(cfg_d: dict[str, Any], slot: int, incarnation: int, channel: tupl
         elif lay.constructed is not None and lay.constructed.rloo_sibling_barrier:
             barrier = SiblingBarrier(sink, max_wait_s=lay.constructed.rloo_barrier_timeout_s)
         store_judged = bool(habit_advice) if lay.constructed is not None else (bool(habit_advice) or plan_teach_on)
+        # An actor restart reuses env_ids while the learner can still hold the old actor's partial trajectories.
+        episode_uid_start = incarnation << 32 if cfg.ppo.gae.macro_vtrace else 0
         store = RolloutStore(sink, RoomIds.from_vocab(vocab), config=cfg.rollout,
                              rewards=dataclasses.replace(cfg.rewards, gamma=cfg.ppo.gae.gamma),
                              advice=bool(old_advice), judged=store_judged,
@@ -1338,7 +1341,7 @@ def actor_main(cfg_d: dict[str, Any], slot: int, incarnation: int, channel: tupl
                                            and cfg.learner.confident_unbiased_mode == "state_only"),
                              critic_k=crit_cfg.draw_k if critic and crit_cfg is not None else 0,
                              record_prog=cfg.ppo.shaping_fade_updates > 0 and cfg.ppo.shaping_end_scale != 1.0,
-                             barrier=barrier)
+                             barrier=barrier, episode_uid_start=episode_uid_start)
         # the seed stream includes the run's start count: a resumed run never replays the episodes of an earlier
         # start (py-review 5.6)
         excluded_seeds = panel_seeds() | eval_panel_seeds(cfg)
@@ -2390,6 +2393,9 @@ def _learner_fields(m: dict[str, Any]) -> dict[str, Any]:
     keep = ("loss_pi", "loss_v", "loss_win", "loss_floors", "loss_hp", "loss_ent_bonus", "loss_uniform_ce",
             "behavior_kl_before_update", "behavior_importance_p99", "behavior_importance_max",
             "gae_cut_segments", "gae_joined_cuts",
+            "macro_vt_episodes", "macro_vt_steps", "macro_vt_mean_len",
+            "macro_vt_rho_mean", "macro_vt_rho_clip_frac", "macro_vt_ev",
+            "macro_vt_ready_steps", "macro_vt_fast_path", "macro_vt_target_s", "macro_vt_opt_s",
             "rnd_mse", "r_int_mean", "r_int_std", "r_int_clip_frac", "a57_int_ext_ratio",
             "entropy", "entropy_norm", "entropy_base", "entropy_base_norm",
             "entropy_by_kind", "approx_kl", "clipfrac", "clipfrac_epoch0", "ratio_dev", "ratio_dev_epoch0",

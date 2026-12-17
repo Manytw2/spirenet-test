@@ -12,7 +12,7 @@ import pytest
 from spire.dashboard import build_html, write_dashboard
 from spire.learner import PPOConfig
 from spire.metrics import MetricsWriter, read_jsonl
-from spire.train import Supervisor, TrainConfig, build, load_config
+from spire.train import Supervisor, TrainConfig, build, config_dict, load_config
 
 
 def small_config(tmp_path: Path, name: str, **over: Any) -> TrainConfig:
@@ -50,6 +50,22 @@ def test_config_parsing(tmp_path: Path) -> None:
     js = tmp_path / "c.json"
     js.write_text(json.dumps({"run_name": "y", "topology": "threads"}), encoding="utf-8")
     assert load_config(js).topology == "threads"
+
+
+def test_macro_vtrace_config_roundtrip_and_stitch_exclusion(tmp_path: Path) -> None:
+    path = tmp_path / "macro.json"
+    settings = {"macro_vtrace": True, "macro_vtrace_c_bar": 0.6, "macro_vtrace_min_steps": 64}
+    config = {"run_name": "test", "ppo": {"gae": settings}}
+    path.write_text(json.dumps(config), encoding="utf-8")
+    cfg = load_config(path)
+    assert cfg.ppo.gae.macro_vtrace_max_len == 96
+    persisted = config_dict(cfg)["ppo"]["gae"]
+    assert {key: persisted[key] for key in settings} == settings
+    assert not any(key.startswith("macro_vtrace") for key in config_dict(TrainConfig("baseline"))["ppo"]["gae"])
+    settings["stitch_segments"] = True
+    path.write_text(json.dumps(config), encoding="utf-8")
+    with pytest.raises(ValueError, match="macro_vtrace and stitch_segments are mutually exclusive"):
+        load_config(path)
 
 
 def _kinds(run: Path) -> dict[str, list[dict[str, Any]]]:

@@ -38,8 +38,23 @@
 
 ---
 
-## 二、代码接入点与使用方式
+## 二、构筑感知探针体检（Deckbuilding & Representation Probes）
 
+> **定位**：上面的 `HealthStats` 只能看出策略“活没活着、有没有死锁”（例如 `CARD_REWARD` 出现 21% 跳牌），但无法区分模型是在**背静态单卡强度表 / 按层数机械跳牌**，还是真正学会了**上下文相关的卡牌构筑选择**。  
+> **原则**：**完全只读（`torch.inference_mode()` + 保持 `model.training` 状态不变）、离线旁路运行、零人工流派先验、与牌组张数无关**，不向训练注入任何额外 reward 或 loss。
+
+| 探针维度 | 核心检测问题 | 核心指标与防误判机制 |
+| :--- | :--- | :--- |
+| **Probe 1：反事实换牌组（Counterfactual Deck Swap）** | 选牌时看没看当前牌组？还是在背静态强卡表？ | 固定 `CARD_REWARD` 候选牌与血量/层数/金币，**严格跨局**互换同职业同幕的 `Zone.DECK`（及可选 `ItemZone.OWNED` 遗物），同步重映射动作与 `VARS` 指针。输出 **Top-1 翻转率（Flip Rate）**、**JS 散度**、**`\|dV\|`**；并单列**高置信翻转率**（`OrigNormH < 0.5`，防乱选假阳性）与**精确同牌数翻转率**（防只看牌数假阳性）。 |
+| **Probe 2：特征消融（Mask Deck / Mask Relics）** | 在选牌/商店/营火中对牌组和遗物的总依赖度各是多少？ | 在 `CARD_REWARD` / `SHOP` / `REST` 界面分别屏蔽 `Zone.DECK` 或 `ItemZone.OWNED`，对比策略 Flip Rate、JS 散度与 `\|dV\|`，拆解模型对牌组 vs. 遗物的依赖权重。 |
+| **Probe 3：无先验牌组协同与多样性（PMI + Diversity）** | 整局打下来有没有涌现牌对协同？有没有坍缩成单一套路？ | 仅纳入自然终局（单列截断/中止/溢出局），计算同职业高层局最终牌组的 **两两平均 Jaccard 距离**、**牌组矩阵 SVD 有效秩（Effective Rank）**，以及**完整 2×2 Laplace 平滑 PMI**（正向关联要求观测共现支持，输出正/负共现关联榜）。 |
+| **Probe 4：网络表征与 Attention 审计（白盒查病因）** | 网络结构本身到底“看见”牌组了吗？编码层有没有塌缩？ | 直接从 `batch["dest"]` / `types` / `raw` 精准分类 `GLOBAL_SEAT` / `DECK` / `RELIC` / `CANDIDATE` / `OTHER`，Hook 最后一层 `qkv` 与 `mask`（关闭 autocast 以 FP32 复算，兼容 BF16），输出各桶 **Attention 份额与 Token 份额**，以及 `DECK` 池化表征的 **有效秩** 与 **平均余弦相似度**。 |
+
+---
+
+## 三、代码接入点与使用方式
+
+### 1. 在线防坍缩体检（`HealthStats`）
 - **核心模块**：[py/spire/health.py](../py/spire/health.py)
   - `HealthStats`：Actor 侧零字符串分配轻量计数器；
   - `merge_health_stats`：Supervisor 侧聚合，写入 `metrics.jsonl` 的 `train` 记录 `health` 字段；
@@ -52,4 +67,20 @@
 - **命令行体检**：
   ```bash
   py/.venv/bin/python refactor/eval_run.py --health <run_dir>
+  ```
+
+### 2. 离线构筑感知探针（`Deckbuilding Probe`）
+- **核心模块**：
+  - [py/spire/deck_probe.py](../py/spire/deck_probe.py)：4 维度只读探针核心实现、二进制帧重打包与跨表引用重映射；
+  - [refactor/probe_deck.py](../refactor/probe_deck.py)：独立 CLI 采样与探针执行入口（自动接通 `Agent57`、`PublicHistory`、`CycleBan`、增量帧 `resolve_elided` 与 `--canonical-rest`）；
+  - [py/tests/test_deck_probe.py](../py/tests/test_deck_probe.py)：13 项回归与端到端测试（含自身交换 `logits`/`value` 一致性、trailer 偏移、BF16 Attention 与 CLI smoke test）。
+- **命令行体检**：
+  ```bash
+  # 对训练 checkpoint 运行完整 4 维度构筑探针（Agent57 冲分档 p=0）
+  py/.venv/bin/python refactor/probe_deck.py \
+      --checkpoint <run_dir_or_ckpt.pt> \
+      --policy-index 0 \
+      --episodes-per-char 10 \
+      --canonical-rest \
+      --out <run_dir>/deck_probe.json
   ```

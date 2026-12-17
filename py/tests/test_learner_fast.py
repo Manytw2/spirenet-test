@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import copy
 import time
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -94,6 +95,29 @@ def test_decoded_segments_are_blocks_with_times(segments: list[Segment]) -> None
         assert d.bootstrap_sample is not None and np.array_equal(d.bootstrap_sample.raw, seg.bootstrap_sample.raw)
     lag = policy_lag_seconds(segments, time.time())
     assert lag is not None and 0 <= lag["p50"] <= lag["max"]
+
+
+@cuda
+def test_fast_graph_recaptures_after_its_only_shape_grows(tok: Tokenizer, segments: list[Segment]) -> None:
+    cfg = PPOConfig(epochs=1, micro_batch=8, bf16=False)
+    learner = Learner(SpireNet(tok.layout, TINY), tok, cfg, device="cuda", graphs=True)
+    batch = learner.prepare(segments[:1], 0)
+    stepper = learner.stepper
+    assert stepper is not None and batch.blk is not None and batch.cols is not None and batch.buckets is not None
+    pf, pi, _ = batch.cols
+    idx = np.array([0], np.int64)
+    bucket = int(batch.buckets[0])
+    stepper.set_den(1, 1, 1, 1, 1, 1, True)
+    stepper.run(batch.blk, idx, pf[idx], pi[idx], bucket)
+    assert stepper.captures == 1
+
+    (shape,) = stepper._res
+    stepper.shape_for(replace(shape, actions=shape.actions + 8), cfg.micro_batch)
+    assert not stepper._res
+
+    stepper.run(batch.blk, idx, pf[idx], pi[idx], bucket)
+    torch.cuda.synchronize()
+    assert stepper.captures == 2
 
 
 def test_micro_batching_and_padding_rules() -> None:

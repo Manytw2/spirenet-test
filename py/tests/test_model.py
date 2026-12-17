@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 import torch
@@ -33,7 +35,7 @@ from spire.schema import (
     Zone,
 )
 from spire.synth import FrameGen, random_frame
-from spire.tokenize import BatchShape, Sample, Tokenizer, TokenizerConfig, batch_to
+from spire.tokenize import BatchShape, Sample, SampleBlock, Tokenizer, TokenizerConfig, batch_to
 from spire.vocab import Catalog, Vocab
 
 TINY = ModelConfig(d_model=64, n_layers=2, n_heads=4, d_ff=128, d_id=16, d_cond=16, d_static=32)
@@ -369,3 +371,31 @@ def test_graph_runner_matches_eager_and_tracks_weight_updates(tok: Tokenizer, ca
         expect = net(batch_to(tok.collate(samples[:5]), "cuda"))["value"]
     assert not torch.allclose(before, after)
     torch.testing.assert_close(after, expect, atol=2e-3, rtol=1e-2)
+
+
+@cuda
+@pytest.mark.parametrize("dtype", [None, torch.bfloat16])
+def test_graph_runner_block_preserves_rows_and_reuses_graph(tok: Tokenizer, catalog: Catalog,
+                                                         frames: list[bytes], dtype: torch.dtype | None) -> None:
+    samples = encode(tok, frames[:5])
+    blk = SampleBlock.from_samples(samples)
+    net = make_net(tok, catalog, config=replace(TINY, pref_value_head=True)).cuda()
+    runner = GraphRunner(net, tok, dtype=dtype)
+    indices = [np.roll(np.arange(len(blk)), shift) for shift in range(5)]
+    keys = ("logits", "value", "pref_value")
+    results = []
+    for idx in indices:  # Reuse pinned stages before synchronizing from the host.
+        out, batch = runner.run_block(blk, idx)
+        results.append((batch["act_mask"].clone(), [out[k].clone() for k in keys]))
+    assert runner.captures == 1
+    for idx, (mask, values) in zip(indices, results):
+        shape = runner.pad_shape(tok.shape_block(blk, idx))
+        eager_batch = batch_to(tok.collate([samples[i] for i in idx], shape=shape), "cuda")
+        with torch.no_grad(), torch.autocast("cuda", dtype=dtype, enabled=dtype is not None):
+            eager = net(eager_batch)
+        torch.testing.assert_close(mask, eager_batch["act_mask"])
+        for key, actual in zip(keys, values):
+            torch.testing.assert_close(actual, eager[key][:len(idx)], atol=2e-3, rtol=1e-2)
+    stream = runner._block_stream
+    runner.run_block(blk, np.resize(indices[0], 9))  # Capture a second block shape in the same pool.
+    assert runner.captures == 2 and stream is not None and runner._block_stream is stream

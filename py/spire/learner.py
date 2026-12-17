@@ -59,7 +59,8 @@ from .distributions import (DEFAULT_POTION_EXPLORATION_ROOMS, batch_choice_keys,
                             uniform_cross_entropy)
 from .exit_buffer import ExitBuffer
 from .hlgauss_migration import migrate_hlgauss_optimizer, migrate_hlgauss_weights
-from .model import SpireNet, hl_gauss_probs, migrate_public_history_weights, state_to_cpu
+from .macro_vtrace import MacroEpisodeAssembler, MacroReadyQueue, MacroTrajectory, compute_vtrace
+from .model import GraphRunner, SpireNet, hl_gauss_probs, migrate_public_history_weights, state_to_cpu
 from .plan_migration import PLAN_PARAM_KEYS, repartition_plan_optimizer
 from .plans import PlanConfig, plan_teach_scale, unpack_plan_ids
 from .rollout import GAEConfig, RolloutBatch, Segment, SegmentEnd, apply_rloo, build_batch, stitch_joins
@@ -77,7 +78,9 @@ from . import rules as rules_mod
 from .rules import N_RULES_ACC, RulesConfig, teach_loss
 from .replica import Replica, normalize_replica_devices
 from .tokenize import CYCLE_BAN_SLOTS, Ent, SampleBlock, Tokenizer
-from .trainstep import C_HPM, C_POL, C_POTEPS, C_VALW, C_WINM, NF, NF_CRITIC, PF_COLS, MicroStepper, bucket_micros, critic_loss, ema_weight
+from .trainstep import (C_ADV, C_ENT, C_HPM, C_LOGP, C_POL, C_POTEPS, C_PREF_MASK, C_PREF_RET, C_RET,
+                        C_TADD, C_TKEEP, C_VALID, C_VALW, C_VOLD, C_WINM, NF, NF_CRITIC, PF_COLS, MicroStepper,
+                        bucket_micros, critic_loss, ema_weight, macro_ppo_loss)
 
 Batch = Mapping[str, Tensor]
 SizeFn = Callable[[Any], int]
@@ -335,6 +338,7 @@ class PPOConfig:
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
+        d["gae"] = self.gae.to_dict()
         if self.critic is None:  # a learner without the critic has the config of tree p4
             del d["critic"]
         if self.kickstart.floor == 0.0:  # a kickstart without a floor has the config of tree p6
@@ -879,6 +883,9 @@ class Learner:
         assert (teacher is None) == (not teacher_sha256), "a teacher needs its checkpoint's sha256"
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         self.cfg = cfg
+        self._macro_assembler = (MacroEpisodeAssembler(cfg.gae.gamma, cfg.gae.macro_vtrace_max_len)
+                                 if cfg.gae.macro_vtrace else None)
+        self._macro_ready = MacroReadyQueue() if cfg.gae.macro_vtrace else None
         self.model = model.to(self.device)
         mcfg = getattr(self.model, "config", None)
         self._hl_gauss = bool(mcfg is not None and getattr(mcfg, "value_bins", 0) > 0)
@@ -1024,6 +1031,7 @@ class Learner:
         self._rules_coef_dev = torch.zeros((), device=self.device) if rules_on else None
         self._rules_acc = torch.zeros(N_RULES_ACC, device=self.device) if rules_on else None
         self.stepper: MicroStepper | None = None
+        self._macro_runner: GraphRunner | None = None
         if fast and cuda and isinstance(tokenizer, Tokenizer):
             for p in self._params + self._cparams:  # persistent gradient buffers (the graphs hold their addresses)
                 p.grad = torch.zeros_like(p)
@@ -1200,6 +1208,8 @@ class Learner:
                 raise RuntimeError("Agent57 requires the fast path and SampleBlock rollouts")
             kinds = np.concatenate([s.kinds for s in segments])
             valid = np.concatenate([s.rnd_valid for s in segments]) & (~np.isin(kinds, COMBAT_KINDS))
+            if cfg.gae.macro_vtrace:
+                valid &= np.concatenate([s.combat_id for s in segments]) < 0
             obs = np.concatenate([s.rnd_obs for s in segments])
             int_rewards = np.zeros(len(valid), dtype=np.float32)
             if valid.any():
@@ -1212,6 +1222,8 @@ class Learner:
                          rewards=rewards, int_rewards=int_rewards, int_gamma=int_gamma)
         if self.rnd is not None and rb.rnd_valid is not None:
             rb.rnd_valid = rb.rnd_valid & (~np.isin(rb.kinds, COMBAT_KINDS))
+            if cfg.gae.macro_vtrace:
+                rb.rnd_valid &= rb.combat_id < 0
         if self.rnd is not None and rnd_warmup:
             rb.a57_beta.fill(0.0)
             rb.pref_active.fill(False)
@@ -1248,6 +1260,13 @@ class Learner:
         t0 = time.perf_counter()
         wall = time.time()
         n = len(rb)
+        macro = self._macro_assembler is not None
+        if macro:
+            assert self._macro_ready is not None
+            self._macro_ready.extend(self._macro_assembler.ingest(
+                segments, rewards=rb.rewards, rnd_rewards=rb.pref_rewards, pref_active=rb.pref_active,
+            ))
+        micro_rows = rb.combat_id >= 0 if macro else None
         crit_stats = self._critic_mix(prepared.critic) if prepared.critic is not None else None
         self._set_tempered(prepared.tempered)
         temps = prepared.temps
@@ -1255,7 +1274,9 @@ class Learner:
         for g in self.opt.param_groups:
             g["lr"] = (lr * g.get("lr_mult", 1.0)) if not g.get("critic") else cfg.critic.lr  # type: ignore[union-attr]
         if cfg.normalize_returns:
-            self.ret_moments.update(rb.returns.astype(np.float64))
+            targets = rb.returns if micro_rows is None else rb.returns[micro_rows]
+            if targets.size:
+                self.ret_moments.update(targets.astype(np.float64))
         kept_rows, conf = self._kept_rows(rb)
         pol_keep: np.ndarray | None = None
         val_w: np.ndarray | None = None
@@ -1267,6 +1288,8 @@ class Learner:
             rows = kept_rows
             if conf is not None and self.confident_unbiased_mode == "ipw_value":
                 val_w = self._confident_val_weights(rb, conf)
+        if micro_rows is not None:
+            rows = rows[micro_rows[rows]]
         n_kept = len(rows)
         n_mb = max(1, round(n_kept / cfg.minibatch))
         early_stop = False
@@ -1311,10 +1334,11 @@ class Learner:
                 self.stepper.allow_lookahead = self.stepper.replay_is_pure_backward()
             orig_net = getattr(self.model, "_orig_mod", self.model)
             if getattr(orig_net, "pref_value_head", None) is not None:
-                ret_m = torch.as_tensor(rb.returns, device=self.device, dtype=torch.float32)
+                targets = rb.returns if micro_rows is None else rb.returns[micro_rows]
+                ret_m = torch.as_tensor(targets, device=self.device, dtype=torch.float32)
                 ret_p = (
                     torch.as_tensor(rb.pref_returns[rb.pref_active], device=self.device, dtype=torch.float32)
-                    if rb.pref_returns is not None and rb.pref_active is not None and rb.pref_active.any()
+                    if not macro and rb.pref_returns is not None and rb.pref_active is not None and rb.pref_active.any()
                     else None
                 )
                 orig_net.popart_update(ret_m, ret_p)
@@ -1327,7 +1351,7 @@ class Learner:
                 rnd_loss.backward()
                 self.rnd_opt.step()
             t_prep = time.perf_counter()
-            for epoch in range(cfg.epochs):
+            for epoch in range(cfg.epochs if n_kept else 0):
                 parts = np.array_split(rows[self.rng.permutation(n_kept)], n_mb)
                 for j, mb in enumerate(parts):
                     ahead = parts[j + 1] if j + 1 < n_mb else None
@@ -1355,7 +1379,7 @@ class Learner:
             sizes = prepared.sizes
             stats = _Accum(self.device)
             t_prep = time.perf_counter()
-            for epoch in range(cfg.epochs):
+            for epoch in range(cfg.epochs if n_kept else 0):
                 parts = np.array_split(rows[self.rng.permutation(n_kept)], n_mb)
                 for j, mb in enumerate(parts):
                     kl = self._minibatch(rb.samples, mb, sizes, tens, stats, epoch, rb.crit, ret_c)
@@ -1366,6 +1390,15 @@ class Learner:
                 if early_stop:
                     break
                 epochs_done = epoch + 1.0
+        macro_metrics = None
+        if self._macro_ready is not None:
+            min_steps = cfg.gae.macro_vtrace_min_steps
+            # Keep normal batches close to their existing cadence and bound unusually large bursts.
+            budget = max(2 * min_steps, min_steps + cfg.gae.macro_vtrace_max_len - 1)
+            trajectories = self._macro_ready.pop_ready(min_steps, max_steps=budget)
+            macro_metrics = (self._macro_update(trajectories) if trajectories else
+                             dict(macro_vt_episodes=0, macro_vt_steps=0, macro_vt_mean_len=0.0))
+            macro_metrics["macro_vt_ready_steps"] = self._macro_ready.steps
         exit_metrics = self._exit_step(lr) if cfg.exit_coef > 0.0 else None
         t_train = time.perf_counter()
         self.version += 1
@@ -1374,6 +1407,9 @@ class Learner:
         if self.publisher is not None:
             self.publish()
         metrics = stats.result()
+        if macro_metrics is not None:
+            metrics["nonfinite_skipped"] += macro_metrics.pop("nonfinite_skipped", 0)
+            metrics.update(macro_metrics)
         if exit_metrics is not None:
             metrics.update(exit_metrics)
         if cfg.kickstart.on:
@@ -1456,7 +1492,7 @@ class Learner:
         if rb.pref_rewards is not None and rb.rnd_valid is not None:
             bonus = rb.pref_rewards[rb.rnd_valid]
             _, ratio = self._fused_advantages(rb, actual_pb)
-            metrics.update(rnd_mse=prepared.rnd_mse, a57_int_ext_ratio=ratio,
+            metrics.update(rnd_mse=prepared.rnd_mse, a57_int_ext_ratio=metrics.get("a57_int_ext_ratio", ratio),
                            r_int_mean=float(bonus.mean()) if bonus.size else 0.0,
                            r_int_std=float(bonus.std()) if bonus.size else 0.0,
                            r_int_clip_frac=float((bonus >= 5.0).mean()) if bonus.size else 0.0)
@@ -1481,6 +1517,199 @@ class Learner:
         if cfg.class_deck_mech_lr_mult != 1.0:
             metrics["class_deck_mech_lr"] = float(lr * cfg.class_deck_mech_lr_mult)
         return metrics
+
+    def _macro_update(self, trajectories: Sequence[MacroTrajectory]) -> dict[str, Any]:
+        """Freeze V-trace targets after the combat updates, then take one macro PPO step."""
+        entered = time.perf_counter()
+        cfg = self.cfg
+        gae = cfg.gae
+        steps = [step for trajectory in trajectories for step in trajectory.steps]
+        n = len(steps)
+        samples = [step.sample for step in steps]
+        rows = np.arange(n)
+        stepper = self.stepper
+        boot_rows = np.asarray([i for i, t in enumerate(trajectories) if t.bootstrap_sample is not None], np.int64)
+        boot_samples = [trajectories[i].bootstrap_sample for i in boot_rows]
+        all_samples = samples + boot_samples
+        boot_micros = list(self._micro_batches(np.arange(len(boot_samples)), self._sizes(boot_samples)))
+        packed = None
+        runner = None
+        if stepper is not None:
+            packed = SampleBlock.from_samples(all_samples)
+            buckets = self.tokenizer.bucket_of(packed.counts[:n, 0])
+            macro_batch = replace(cfg, micro_batch=min(64, cfg.micro_batch))
+            fast_micros = bucket_micros(rows, buckets, macro_batch)
+            micros = [idx for _, idx in fast_micros]
+            if stepper.graphs:
+                if self._macro_runner is None:
+                    self._macro_runner = GraphRunner(self.model, self.tokenizer,
+                                                     dtype=torch.bfloat16 if self.autocast else None)
+                runner = self._macro_runner
+        else:
+            micros = list(self._micro_batches(rows, self._sizes(samples)))
+        device = self.device
+        pi = np.asarray([(step.action, step.kind) for step in steps], np.int64)
+        actions, kinds = torch.as_tensor(pi, device=device).T
+        old_logp = np.asarray([step.logp_beh for step in steps], np.float32)
+        taste = np.asarray([(step.t_keep, step.t_add) for step in steps], np.float32)
+        keep, add = torch.as_tensor(taste, device=device).T
+        n_legal = np.asarray([step.n_legal for step in steps])
+        pref_active = np.asarray([step.pref_active for step in steps], dtype=bool)
+        orig_net = getattr(self.model, "_orig_mod", self.model)
+        has_popart = getattr(orig_net, "pref_value_head", None) is not None
+
+        def predict(idx: np.ndarray) -> dict[str, Tensor]:
+            if runner is None or packed is None:
+                return self._forward(self.model, [all_samples[j] for j in idx])
+            raw, inputs = runner.run_block(packed, idx)
+            out = {k: v.float() for k, v in raw.items()}
+            if cfg.exploration_choice_uniform:
+                out["choice_keys"] = batch_choice_keys(
+                    inputs, self._choice_verb_slot, exclude_discard_potion=cfg.exclude_discard_potion_uniform,
+                )[:len(idx)]
+            return out
+
+        def policy(out: dict[str, Tensor], i: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+            logits = out["logits"]
+            legal = torch.isfinite(logits)
+            eps = None if self._exploration is None else self._exploration[kinds[i]]
+            reference = (choice_uniform_probs(legal, out["choice_keys"])
+                         if cfg.exploration_choice_uniform else None)
+            base = legal_uniform_log_probs(logits, eps, reference)
+            logp = top1_mask_log_probs(base, legal, kinds[i] != int(Kind.TREASURE), cfg.macro_top1_mask_prob)
+            action = actions[i, None]
+            chosen = logp.gather(1, action).squeeze(1)
+            if self._beh_mix:
+                chosen = taste_log_prob(chosen, keep[i], add[i])
+            chosen_legal = legal.gather(1, action).squeeze(1)
+            ent = -(torch.where(legal, base.exp(), 0.0) * base).sum(-1)
+            return chosen, chosen_legal, ent
+
+        predicted = torch.empty((n, 4), device=device)  # logp, denormalized V_ext and V_int, chosen-legal mask
+        boot = np.asarray([(t.bootstrap_value, t.pref_bootstrap) for t in trajectories])
+        boot_pred = torch.empty((len(boot_rows), 2), device=device)
+        was_training = self.model.training
+        self.model.eval()
+        try:
+            with torch.no_grad():
+                for mb in micros:
+                    i = torch.as_tensor(mb, device=device)
+                    out = predict(mb)
+                    chosen, legal, _ = policy(out, i)
+                    predicted[i, 0] = torch.where(legal, chosen, float("-inf"))
+                    predicted[i, 1] = out["value"]
+                    predicted[i, 2] = out["pref_value"] if has_popart else 0.0
+                    predicted[i, 3] = legal.float()
+                for mb in boot_micros:
+                    i = torch.as_tensor(mb, device=device)
+                    out = predict(mb + n)
+                    boot_pred[i, 0] = out["value"]
+                    boot_pred[i, 1] = out["pref_value"] if has_popart else 0.0
+            logp, values, pref_values, chosen_legal = predicted.cpu().numpy().T
+            boot[boot_rows] = boot_pred.cpu().numpy()
+            pol = (n_legal > 1) & chosen_legal.astype(bool)
+            ret, adv, p_ret, p_adv = np.zeros((4, n), np.float32)
+            characters = np.zeros((n, 4), np.int32)
+            seats = np.empty(n, np.int8)
+            beta = np.empty(n, np.float32)
+            clips = dict(rho_bar=gae.macro_vtrace_rho_bar, c_bar=gae.macro_vtrace_c_bar)
+            start = 0
+            for j, trajectory in enumerate(trajectories):
+                end = start + len(trajectory.steps)
+                sl = slice(start, end)
+                meta = trajectory.meta
+                seats[sl] = len(meta.characters)
+                characters[sl, :len(meta.characters)] = meta.characters
+                beta[sl] = meta.a57_beta
+                ret[sl], adv[sl] = compute_vtrace(
+                    [step.reward for step in trajectory.steps], [step.discount for step in trajectory.steps],
+                    logp[sl], values[sl], old_logp[sl], trajectory.terminal, bootstrap=boot[j, 0], **clips,
+                )
+                if pref_active[sl].any():
+                    p_ret[sl], p_adv[sl] = compute_vtrace(
+                        [step.rnd_reward for step in trajectory.steps], np.full(end - start, cfg.agent57.gamma_int),
+                        logp[sl], pref_values[sl], old_logp[sl], trajectory.terminal, bootstrap=boot[j, 1], **clips,
+                    )
+                start = end
+            rho = np.exp(np.clip(logp.astype(np.float64) - old_logp, -20.0, 20.0))
+            ev = explained_variance(values, ret)
+            complete_lengths = [len(t) for t in trajectories if t.terminal and not t.continuation]
+            metrics = dict(macro_vt_episodes=len(complete_lengths), macro_vt_steps=n,
+                           macro_vt_mean_len=float(np.mean(complete_lengths)) if complete_lengths else 0.0,
+                           macro_vt_rho_mean=float(np.minimum(rho, gae.macro_vtrace_rho_bar).mean()),
+                           macro_vt_rho_clip_frac=float((rho > gae.macro_vtrace_rho_bar).mean()),
+                           macro_vt_ev=ev if math.isfinite(ev) else None,
+                           macro_vt_fast_path=stepper is not None,
+                           macro_vt_target_s=time.perf_counter() - entered)
+            if gae.macro_vtrace_loss_coef == 0.0:
+                return metrics
+            if not np.isfinite(ret).all() or not np.isfinite(p_ret).all():
+                metrics["nonfinite_skipped"] = 1
+                return metrics
+            adv = _normalize_advantages(adv, pol, characters, adv_norm=cfg.adv_norm,
+                                        by_lineup=cfg.adv_norm_by_lineup, balance_loss=False)
+            mixed = pol & pref_active & (beta > 0.0)
+            if mixed.any():
+                intrinsic = beta[mixed] * (p_adv[mixed] - p_adv[mixed].mean())
+                metrics["a57_int_ext_ratio"] = float(np.sqrt(
+                    np.sum(intrinsic.astype(np.float64) ** 2) / max(np.sum(adv[pol].astype(np.float64) ** 2), 1e-16)
+                ))
+                adv[mixed] += intrinsic
+            if cfg.balance_lineup_loss:
+                adv = _normalize_advantages(adv, pol, characters, adv_norm=False, by_lineup=False, balance_loss=True)
+
+            optimizing = time.perf_counter()
+            if cfg.normalize_returns:
+                self.ret_moments.update(ret.astype(np.float64))
+            v_scale = 1.0 / self.ret_moments.var if cfg.normalize_returns else 1.0
+            den_pol = max(1, int(pol.sum()))
+            den_pref = max(1, int(pref_active.sum()))
+            ent_coef = self._ent_by_kind[[step.kind for step in steps]]
+            if cfg.ent_coef_seat_scaled:
+                ent_coef = ent_coef / seats
+            if cfg.ent_normalize:
+                ent_coef = ent_coef / np.log(np.maximum(n_legal, 2).astype(np.float32))
+            if has_popart:
+                orig_net.popart_update(torch.as_tensor(ret, device=device),
+                                       torch.as_tensor(p_ret[pref_active], device=device))
+            pf = np.zeros((n, stepper.nf if stepper is not None else NF), np.float32)
+            pf[:, C_LOGP], pf[:, C_ADV], pf[:, C_RET] = old_logp, adv, ret
+            pf[:, C_POL], pf[:, C_ENT], pf[:, C_VALID] = pol, ent_coef, 1.0
+            pf[:, C_TKEEP], pf[:, C_TADD] = taste.T
+            pf[:, C_PREF_MASK], pf[:, C_PREF_RET] = pref_active, p_ret
+            if cfg.value_clip is not None:
+                pf[:, C_VOLD] = [step.value for step in steps]
+            set_to_none = stepper is None
+            self.opt.zero_grad(set_to_none=set_to_none)
+            if stepper is not None:
+                assert packed is not None and stepper.macro_loss_ok is not None
+                stepper.set_macro_den(den_pol, n, den_pref, v_scale)
+                for bucket, mb in fast_micros:
+                    stepper.run(packed, mb, pf[mb], pi[mb], bucket, macro=True)
+                loss_ok = stepper.macro_loss_ok
+            else:
+                pf_t = torch.as_tensor(pf, device=device)
+                loss_ok = torch.ones((), dtype=torch.bool, device=device)
+                for mb in micros:
+                    i = torch.as_tensor(mb, device=device)
+                    out = self._forward(self.model, [samples[j] for j in mb])
+                    chosen, _, ent = policy(out, i)
+                    loss = macro_ppo_loss(out, orig_net, cfg, pf_t[i], chosen, ent, den_pol, n, den_pref, v_scale)
+                    loss_ok &= torch.isfinite(loss.detach())
+                    loss.backward()
+            gn = torch.nn.utils.clip_grad_norm_(self._params, cfg.grad_clip)
+            if bool(loss_ok & torch.isfinite(gn)):
+                self.opt.step()
+                self._ema_step()
+                if self.replica is not None:
+                    self.replica.copy_from(self.model)
+            else:
+                metrics["nonfinite_skipped"] = 1
+            self.opt.zero_grad(set_to_none=set_to_none)
+            metrics["macro_vt_opt_s"] = time.perf_counter() - optimizing
+            return metrics
+        finally:
+            self.model.train(was_training)
 
     def _confident_val_weights(self, rb: RolloutBatch, conf: np.ndarray) -> np.ndarray:
         """Inverse-probability weights for kept value/aux rows under ``confident_unbiased_mode == 'ipw_value'``:
@@ -1784,6 +2013,8 @@ class Learner:
     def _fused_advantages(self, rb: RolloutBatch, plan_bonus: float) -> tuple[np.ndarray, float]:
         cfg = self.cfg
         pol = rb.n_legal > 1
+        if cfg.gae.macro_vtrace:
+            pol &= rb.combat_id >= 0
         adv = _normalize_advantages(
             self._policy_advantages(rb, plan_bonus), pol, rb.characters,
             adv_norm=cfg.adv_norm, by_lineup=cfg.adv_norm_by_lineup, balance_loss=False,
@@ -1813,6 +2044,8 @@ class Learner:
         cfg = self.cfg
         temps, combat, _ = self._temps(rb)
         pol = rb.n_legal > 1
+        if cfg.gae.macro_vtrace:
+            pol &= rb.combat_id >= 0
         adv, _ = self._fused_advantages(rb, plan_bonus)
         self._add_combat_hp_advantage(adv, rb, pol)
         n = len(rb)
@@ -1844,7 +2077,8 @@ class Learner:
         pf[:, col("pot_eps")] = self._potion_eps_array(rb, blk)
         pf[:, col("val_w")] = 1.0
         pf[:, col("pref_ret")] = rb.pref_returns if rb.pref_returns is not None else 0.0
-        pf[:, col("pref_mask")] = rb.pref_active.astype(np.float32) if rb.pref_active is not None else 0.0
+        pf[:, col("pref_mask")] = (rb.pref_active.astype(np.float32)
+                                    if rb.pref_active is not None and not cfg.gae.macro_vtrace else 0.0)
         if cfg.critic is not None:  # the tower's targets (CRITIC_PF_COLS, after PF_COLS)
             pf[:, NF:NF_CRITIC] = self._critic_targets(rb)
         pi = np.stack([rb.actions.astype(np.int64), rb.kinds.astype(np.int64)], 1)
@@ -2250,6 +2484,8 @@ class Learner:
         temps, combat = self._temperature(rb)
         adv = self._policy_advantages(rb, plan_bonus)
         pol = rb.n_legal > 1
+        if cfg.gae.macro_vtrace:
+            pol &= rb.combat_id >= 0
         adv = _normalize_advantages(
             adv, pol, rb.characters,
             adv_norm=cfg.adv_norm,
@@ -2727,12 +2963,14 @@ class Learner:
     def _batch_metrics(self, rb: RolloutBatch) -> dict[str, Any]:
         ev_kind = {}
         kinds, counts = np.unique(rb.kinds, return_counts=True)
-        for k in np.unique(rb.kinds):
-            sel = rb.kinds == k
+        scope = rb.combat_id >= 0 if self.cfg.gae.macro_vtrace else slice(None)
+        values, targets, update_kinds = rb.values[scope], rb.returns[scope], rb.kinds[scope]
+        for k in np.unique(update_kinds):
+            sel = update_kinds == k
             if sel.sum() > 1:
-                ev_kind[Kind(int(k)).name] = explained_variance(rb.values[sel], rb.returns[sel])
+                ev_kind[Kind(int(k)).name] = explained_variance(values[sel], targets[sel])
         return {
-            "explained_variance": explained_variance(rb.values, rb.returns),
+            "explained_variance": explained_variance(values, targets) if targets.size else float("nan"),
             "explained_variance_by_kind": ev_kind,
             "sample_counts_by_kind": {Kind(int(k)).name: int(n) for k, n in zip(kinds, counts)},
             "sample_share_by_kind": {Kind(int(k)).name: float(n / len(rb.kinds)) for k, n in zip(kinds, counts)},
