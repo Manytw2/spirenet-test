@@ -4,14 +4,14 @@
 > **前置诊断**：见 [find.md](./find.md)（从现有补丁反推的 3 个建模层核心矛盾）。
 >
 > > [!IMPORTANT]
-> > **当前最新正式基线（Active Baseline = `EXP-03` B 组算法基线 + `EXP-04` D2 性能基线）**
-> > 后续**所有新实验**必须严格基于以下配置出发，**禁止退回最原始基线**：
+> > **当前最新正式基线（Active Baseline = `EXP-18` 4 档 Agent57-PPO + `EXP-04` D2 性能基线）**
+> > 后续**所有新实验**必须严格基于以下配置出发，**禁止退回旧基线**：
 > > - **动作空间（`EXP-01` / `EXP-06`）**：`hosts.canonical_rest = true`、`tokenizer.commit_select = false`、`tokenizer.commit_removal = true`、`tokenizer.cycle_ban = true`
-> > - **时间尺度（`EXP-02` / `EXP-03`）**：`ppo.gae.macro_micro = true`、`ppo.gae.stitch_segments = false`（已正式淘汰 `stitch_segments=true`）
-> > - **Win 4060 性能配置（`EXP-04` D2）**：`2 actors × 12 envs = 24 envs`（正好为 6 角色整数倍）、`iteration_samples = 2048`、`blocking_sync = false`、`cuda_graphs = true`（`~1,015 DPS`）
-> > - **多角色混训开关（`EXP-05` 新增，单训默认关、混训全开）**：`episodes.partition_envs`、`ppo.adv_norm_by_lineup`、`ppo.balance_lineup_loss`
-> > - **奖励配置（`EXP-09` 升格）**：`rewards.hp_coef = 0.0`（移除血量势能塑形后，Critic 精度、喝药、买遗物、长期熵保持与同算力胜率全面胜出）
-> > - **中长线稳定性超参（`EXP-08` 排雷升格，并在 `EXP-08` / `EXP-09` 实战验证）**：`ppo.lr = 2e-4`、`ppo.target_kl = 0.03`（原版 `learner.py` 为省 GPU→CPU 同步默认关闭 `target_kl`，但在本 4 层模型中长线训练中开启后几乎无吞吐损失且能有效兜底防 KL 爆炸；**禁止在 >2,000u 长跑中使用 `lr=1e-3`**）
+> > - **时间尺度与价值架构（`EXP-02` / `EXP-03` / `EXP-12`）**：`ppo.gae.macro_micro = true`、`ppo.gae.stitch_segments = false`、`model.pref_value_head = true`（PopArt 双头向量 Critic + 双路独立 GAE）
+> > - **探索与多视野学习（`EXP-10` / `EXP-16` / `EXP-18` 升格）**：`ppo.macro_top1_mask_prob = 0.2`（排除 `TREASURE`）、`ppo.agent57.enabled = true`（`n_policies = 4`、`gamma = 0.97~0.999`、`beta_max = 0.3`、仅宏观步 RND 好奇心、内在优势仅去均值不做单位方差拉满、角色 EMA 去基线 UCB）
+> > - **奖励配置（`EXP-09` 升格）**：`rewards.hp_coef = 0.0`、`ppo.combat_hp_loss_adv_coef = 0.0`（纯主线外在奖励，零手工资源偏置；战后血量通过模型内置 `hp_pred` 辅助头监督）
+> > - **Win 4060 性能与稳定性配置（`EXP-04` D2 / `EXP-08`）**：`2 actors × 12 envs = 24 envs`、`iteration_samples = 2048`、`blocking_sync = false`、`cuda_graphs = true`、`ppo.lr = 2e-4`、`ppo.target_kl = 0.03`、`ppo.ent_coef = 0.006`（**禁止在 >2,000u 长跑中使用 `lr=1e-3`**）
+> > - **多角色混训开关（`EXP-05` 升格）**：`episodes.partition_envs = true`、`ppo.adv_norm_by_lineup = true`、`ppo.balance_lineup_loss = true`
 
 ---
 
@@ -30,40 +30,21 @@
 
 ## 二、推进路线图
 
-### Phase 0：打通本地最小验证闭环（当前阶段）
-- [x] macOS arm64 原生编译并启动 `SpireHost`（`v0.114.0`，词表与 `catalog.json` 导出零差异）
-- [x] 跑通 Python ↔ `SpireHost` 联调（`py/scripts/smoke_real_host.py`，单宿主 249 decisions/s，0 错误）
-- [x] 跑通 `EXP-000`：Mac（PyTorch MPS + 4 真宿主）小模型短跑基线（40.7s 完成 15 updates / 253 局，0 报错）
+### Phase 0–4：基础设施、动作规范化、纯主线奖励与六角色联训（✅ 已全部完成）
+- [x] **Phase 0（闭环与吞吐）**：macOS/Windows 真宿主联调、`EXP-04` D2 性能基线锁定（`2a×12e, cuda_graphs=true`，稳态 `2,200~2,550 DPS`）与 `eval_run.py --health` 防坍缩体检体系。
+- [x] **Phase 1（动作空间规范化）**：`EXP-01` 营火 1 层原子动作（`canonical_rest=true`）+ `EXP-06` 消除删牌取消自环（`commit_removal=true`，`RemCan%` 归 `0.00%`）。
+- [x] **Phase 2（时间尺度解耦与纯主线奖励）**：`EXP-02/03` 确立 `macro_micro=true`（淘汰 `stitch_segments`）；`EXP-08/09` 确立 `lr=2e-4, target_kl=0.03` 并移除血量势能塑形（`hp_coef=0.0`），25,000u 达成 6 角色全员通关（106 胜）。
+- [x] **Phase 3–4（无静态表自主删牌与六角色共享骨干混训）**：`EXP-05/06/07` 验证纯共享骨干 6 角色混训 6:0 完胜单训，确立 `A0 → ... → A10` 阶梯推进路线。
 
-### Phase 1：主线 A — 动作空间规范化（治“UI 噪音与信息割裂”）
-- **目标问题**：火堆界面把“锻造”拆成 3 步 UI，导致外层看不到升级预览、内层看不到父级选项，且被迫依赖 `commit_select` 扣掉取消键。
-- **核心假设**：将火堆的“锻造 + 选牌”折叠为单步原子动作（或在同一决策点补齐升级预览），可以无需 `commit_select` 补丁就消除“反复点取消”病态，并提升网络在火堆上的决策质量。
-- **验证方式**：关闭 `commit_select`，对比 `原版多步 UI` vs `原子动作` 的火堆取消率、升牌率、选牌合理性与前期爬塔速度。
+### Phase 5：无人工偏见的自主探索与多视野学习（✅ 已完成，确立 `EXP-18` 新基线）
+- **攻克目标**：解决 `EXP-08/09` 暴露的三大长线死结——`CARD_REWARD` 锁死 100% 拿牌、`REST` 0% 锻造、以及死时残留大量药水。
+- **演进路径**：`EXP-10`（宏观 Top-1 反遮罩）→ `EXP-11/12/13`（PopArt 双头向量 Critic + 双路独立 GAE）→ `EXP-15/16/17/18`（完整 4 档 Agent57-PPO：仅宏观步 RND 好奇心 + 去 `adv_norm` 衰减融合 + 角色 EMA 去基线 UCB）。
+- **里程碑成果（`EXP-18` 25,000u）**：全程 `[OK]` 0 告警，以 **`107` 胜（6/6 角色全通关）反超 `EXP-09`**，并历史上首次自然涌现 **`21%` 跳牌、`10%` 营火锻造、`10%` 买遗物、`DeathPot = 0.04` 瓶**，UCB 末段精准收敛至纯冲分长视野档 `p=0`。
 
-### Phase 2：主线 B — 奖励信号与时间尺度解耦（治“短视与信用分配失效”）
-- **目标问题**：`hp_shaping` 在 Critic 未收敛前制造回血短视；`floor/elite` 进度奖励诱导苟活；战斗内数百步出牌稀释了战斗外构筑决策的梯度。
-- **阶段决策（2026-12-15）**：
-  - **暂缓改动 `hp_shaping` 与进度奖励（矛盾 2 挂起）**：
-    1. `EXP-002` 引入营火原子动作后，`RestH` 已维持在健康区间（`0.461`），未发生探索锁死；在 19M 长线训练下，势能塑形（`hp_shaping`）会随 Critic 收敛回归理论无偏，贸然删改或破坏势能形式反而可能拖慢战斗学习或引入永久偏差。
-    2. `floor/elite` 进度奖励虽在长线存在理论偏差，但在本地 Mac 60u（0% 胜率）阶段无法提供有效验证信号；留待后续上 CUDA 长跑、胜率起飞后再评估衰减或切向 `pwin`。
-  - **Phase 2 后续重心**：聚焦不受训练步数自然消除的结构性问题——**矛盾 1（微观战斗 vs 宏观构筑的时间尺度撕裂与信用分配）**，以及继续排查其他高性价比的 **动作空间/表征规范化** 点。
-- **验证方式**：在 `EXP-002` 基线上，优先评估时间尺度解耦或新的动作空间规范化改动对长视野决策（升牌、删牌、构筑）与平均层数的影响。
-
-### Phase 3：主线 C — 放开人为拐杖后的自主学习（治“表征与探索上限”）
-- **目标问题**：静态删牌表（`removal-ratings.json`）与重度手工规则替代了网络的自主判断。
-- **核心假设**：在 Phase 1 & Phase 2 改善学习信号后，即使完全不给静态删牌表，网络也能通过合理的探索机制自主学会区分“废牌/诅咒 vs 核心牌”。
-- **阶段结论（`EXP-06`）**：
-  - 确认当前基线已默认关闭 `removal_rule`，新增不依赖评分表的纯体检分类器 `RemovalClassifier`（默认记录 `Rem/Ep`、`RemCan%`、`Junk%` 至 `metrics.jsonl` 与 `eval_run.py`）；
-  - 通过 `tokenizer.commit_removal = true` 消除战斗外 `DECK_REMOVAL`（商店/事件删牌）的 0 成本 `CANCEL` 自环，`RemCan%` 从 `8.97%` 精准归 `0.00%`，纳入新基线。
-
-### Phase 4：主线 D — 全角色统一表征与跨职业泛化（治“一角一网的样本浪费与跨职业 OOD”）
-- **目标问题**：每个角色从头单训一个网络，导致 70%~80% 的通用知识（怪物 AI、格挡/斩杀、地图、商店、通用遗物）重复学习；且单角色网络在局内碰到跨职业卡牌/机制（如棱镜碎片、跨职业事件）时属于 OOD，无法有效应对。
-- **核心判断与设计原则**：
-  - **机制同源性**：绝大多数职业机制本质上是“伤害/防御/费用循环”的不同数值表达（如毒、力量、易伤、虚弱、充能球底层高度相通，仅愚者等少数强状态机机制较特殊），因此**纯共享骨干本身具备很高的可行性**；
-  - **禁止按 `character_id` 做硬隔离分支**，保持全职业在同一个共享语义空间内交互，天然兼容跨职业卡牌/机制融合。
-- **推进思路**：
-  1. 优先验证最干净的**纯共享骨干多角色联合训练**（`episodes.lineups` 混合采样），在同等总步数下对比“多角色联训” vs “单角色各分 1/N 步数单训”的样本效率与爬塔表现；
-  2. 针对多角色混训的工程痛点，优先解决**按角色分池做 Advantage 归一化**与**采样配比均衡**；若实测发现愚者等特殊机制与其他角色存在明显梯度拉扯，再针对性引入**内容/机制驱动的 MoE**（而非按角色 ID 硬路由）。
+### Phase 6：下一阶段重点（当前阶段）
+- **方向 A（高胜率与难度阶梯）**：基于 `EXP-18` 新基线推进更长算力训练与 `A0 → A1 → ... → A10` 进阶课程，重点拉升 `SILENT` 等弱势职业胜率。
+- **方向 B（Agent57 精细化）**：针对 `EXP-18` 暴露的“单头共享拟合多 $\gamma$ 导致 Critic `EV` 略低于单 $\gamma$、前期慢热”问题，评估按档分头/分档 PopArt 或更优的 $\gamma$ 区间。
+- **方向 C（模型容量与表征升级）**：在当前干净的算法底座上，验证更大模型深度/宽度或辅助任务对高难度通关率的天花板提升。
 
 ---
 
